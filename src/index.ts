@@ -58,6 +58,44 @@ async function removeInboxConversation(env: Env, uid: string, roomId: string) {
   });
 }
 
+async function checkRoomPermission(
+  env: Env,
+  uid: string,
+  roomId: string
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  if (roomId.startsWith("dm_")) {
+    const parts = roomId.slice(3).split("_");
+    if (!parts.includes(uid)) {
+      return { ok: false, status: 403, message: "无权访问该私聊" };
+    }
+    const peerId = parts[0] === uid ? parts[1] : parts[0];
+    const friendship = await env.DB.prepare(
+      `SELECT status FROM friendships
+       WHERE ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))
+         AND status = 'accepted'`
+    )
+      .bind(uid, peerId, peerId, uid)
+      .first();
+    if (!friendship) {
+      return { ok: false, status: 403, message: "对方已不是你的好友" };
+    }
+    return { ok: true };
+  }
+  if (roomId.startsWith("group_")) {
+    const groupId = roomId.slice(6);
+    const member = await env.DB.prepare(
+      `SELECT user_id FROM group_members WHERE group_id = ? AND user_id = ?`
+    )
+      .bind(groupId, uid)
+      .first();
+    if (!member) {
+      return { ok: false, status: 403, message: "你已不在该群聊中" };
+    }
+    return { ok: true };
+  }
+  return { ok: false, status: 400, message: "Invalid roomId" };
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
@@ -139,12 +177,24 @@ export default {
       // =====================================================================
       // 2. 认证接口 (/api/auth/*)
       // =====================================================================
+      if (path === "/api/auth/config" && method === "GET") {
+        const requireInviteCode = Boolean(env.REGISTER_CODE && env.REGISTER_CODE.trim().length > 0);
+        return jsonResponse({ requireInviteCode });
+      }
+
       if (path === "/api/auth/register" && method === "POST") {
         const body = (await request.json()) as {
           username?: string;
           nickname?: string;
           password?: string;
+          inviteCode?: string;
         };
+
+        const requiredCode = (env.REGISTER_CODE || "").trim();
+        if (requiredCode && String(body.inviteCode || "").trim() !== requiredCode) {
+          return errorResponse("注册邀请码错误或未填写", 403);
+        }
+
         const username = String(body.username || "").trim().toLowerCase();
         const nickname = String(body.nickname || "").trim();
         const password = String(body.password || "");
@@ -170,8 +220,8 @@ export default {
         const now = Date.now();
 
         await env.DB.prepare(
-          `INSERT INTO users (id, username, nickname, password_hash, avatar_color, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO users (id, username, nickname, password_hash, avatar_color, avatar_url, created_at)
+           VALUES (?, ?, ?, ?, ?, '', ?)`
         )
           .bind(uid, username, nickname, passwordHash, avatarColor, now)
           .run();
@@ -179,7 +229,7 @@ export default {
         const token = await signJWT({ uid, username, nickname, avatarColor }, env);
         return jsonResponse({
           token,
-          user: { uid, username, nickname, avatarColor },
+          user: { uid, username, nickname, avatarColor, avatarUrl: "" },
         });
       }
 
@@ -189,7 +239,7 @@ export default {
         const password = String(body.password || "");
 
         const user = await env.DB.prepare(
-          `SELECT id, username, nickname, password_hash, avatar_color FROM users WHERE username = ?`
+          `SELECT id, username, nickname, password_hash, avatar_color, avatar_url FROM users WHERE username = ?`
         )
           .bind(username)
           .first<{
@@ -198,6 +248,7 @@ export default {
             nickname: string;
             password_hash: string;
             avatar_color: string;
+            avatar_url: string | null;
           }>();
 
         if (!user || !(await verifyPassword(password, user.password_hash))) {
@@ -221,6 +272,7 @@ export default {
             username: user.username,
             nickname: user.nickname,
             avatarColor: user.avatar_color,
+            avatarUrl: user.avatar_url || "",
           },
         });
       }
@@ -231,7 +283,114 @@ export default {
         if (!currentUser) return errorResponse("请先登录", 401);
 
         if (path === "/api/auth/me" && method === "GET") {
-          return jsonResponse({ user: currentUser });
+          const fresh = await env.DB.prepare(
+            `SELECT id, username, nickname, avatar_color, avatar_url FROM users WHERE id = ?`
+          )
+            .bind(currentUser.uid)
+            .first<{
+              id: string;
+              username: string;
+              nickname: string;
+              avatar_color: string;
+              avatar_url: string | null;
+            }>();
+          if (!fresh) return errorResponse("用户不存在", 401);
+          return jsonResponse({
+            user: {
+              uid: fresh.id,
+              username: fresh.username,
+              nickname: fresh.nickname,
+              avatarColor: fresh.avatar_color,
+              avatarUrl: fresh.avatar_url || "",
+            },
+          });
+        }
+
+        // 修改个人昵称与头像
+        if (path === "/api/auth/profile" && method === "POST") {
+          const body = (await request.json()) as {
+            nickname?: string;
+            avatarColor?: string;
+            avatarUrl?: string;
+          };
+          const nickname = String(body.nickname || "").trim();
+          if (nickname.length < 1 || nickname.length > 24) {
+            return errorResponse("昵称长度需为 1~24 个字符");
+          }
+          const avatarColor = /^#[0-9a-fA-F]{6}$/.test(String(body.avatarColor || ""))
+            ? String(body.avatarColor)
+            : currentUser.avatarColor;
+          let avatarUrl = String(body.avatarUrl || "").trim();
+          if (avatarUrl && (!avatarUrl.startsWith("data:image/") || avatarUrl.length > 150_000)) {
+            return errorResponse("头像图片格式无效或体积过大");
+          }
+
+          await env.DB.prepare(
+            `UPDATE users SET nickname = ?, avatar_color = ?, avatar_url = ? WHERE id = ?`
+          )
+            .bind(nickname, avatarColor, avatarUrl, currentUser.uid)
+            .run();
+
+          const token = await signJWT(
+            {
+              uid: currentUser.uid,
+              username: currentUser.username,
+              nickname,
+              avatarColor,
+            },
+            env
+          );
+
+          return jsonResponse({
+            token,
+            user: {
+              uid: currentUser.uid,
+              username: currentUser.username,
+              nickname,
+              avatarColor,
+              avatarUrl,
+            },
+          });
+        }
+
+        // WebRTC 全局拒接信令（对方在首页弹窗点击拒接时调用）
+        if (path === "/api/rtc/reject" && method === "POST") {
+          const body = (await request.json()) as { roomId?: string };
+          const roomId = String(body.roomId || "");
+          if (!roomId.startsWith("dm_")) return errorResponse("Invalid roomId", 400);
+          const perm = await checkRoomPermission(env, currentUser.uid, roomId);
+          if (!perm.ok) return errorResponse(perm.message, perm.status);
+
+          const stub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
+          await stub.fetch("https://internal/internal/system", {
+            method: "POST",
+            body: JSON.stringify({
+              rtcEvent: {
+                event: "rtc_reject",
+                roomId,
+                fromUid: currentUser.uid,
+                fromName: currentUser.nickname,
+              },
+            }),
+          });
+          return jsonResponse({ ok: true });
+        }
+
+        // 置顶 / 取消置顶会话 (POST /api/conversations/:roomId/pin)
+        const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin$/);
+        if (pinConvMatch && method === "POST") {
+          const roomId = decodeURIComponent(pinConvMatch[1]);
+          const body = (await request.json()) as {
+            roomType?: string;
+            targetId?: string;
+            displayName?: string;
+            avatarColor?: string;
+          };
+          const stub = env.USER_INBOX.get(env.USER_INBOX.idFromName(currentUser.uid));
+          return stub.fetch("https://internal/toggle-pin", {
+            method: "POST",
+            body: JSON.stringify({ roomId, ...body }),
+          });
         }
 
         // 清理无效会话记录 (DELETE /api/conversations/:roomId)
@@ -243,43 +402,31 @@ export default {
         }
 
         // ===================================================================
-        // 3. 房间历史消息分页加载与权限校验 (GET /api/rooms/:roomId/history)
+        // 3. 房间历史消息分页加载 & 关键词搜索
         // ===================================================================
         const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history$/);
         if (historyMatch && method === "GET") {
           const roomId = decodeURIComponent(historyMatch[1]);
-          if (roomId.startsWith("dm_")) {
-            const parts = roomId.slice(3).split("_");
-            if (!parts.includes(currentUser.uid)) {
-              return errorResponse("无权查看该私聊历史", 403);
-            }
-            const peerId = parts[0] === currentUser.uid ? parts[1] : parts[0];
-            const friendship = await env.DB.prepare(
-              `SELECT status FROM friendships
-               WHERE ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))
-                 AND status = 'accepted'`
-            )
-              .bind(currentUser.uid, peerId, peerId, currentUser.uid)
-              .first();
-            if (!friendship) {
-              return errorResponse("对方已不是你的好友", 403);
-            }
-          } else if (roomId.startsWith("group_")) {
-            const groupId = roomId.slice(6);
-            const member = await env.DB.prepare(
-              `SELECT user_id FROM group_members WHERE group_id = ? AND user_id = ?`
-            )
-              .bind(groupId, currentUser.uid)
-              .first();
-            if (!member) return errorResponse("你已不在该群聊中", 403);
-          } else {
-            return errorResponse("Invalid roomId", 400);
-          }
+          const perm = await checkRoomPermission(env, currentUser.uid, roomId);
+          if (!perm.ok) return errorResponse(perm.message, perm.status);
 
           const beforeId = url.searchParams.get("beforeId") || "";
           const stub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
           return stub.fetch(
             `https://internal/internal/history?beforeId=${encodeURIComponent(beforeId)}&limit=30`
+          );
+        }
+
+        const searchMatch = path.match(/^\/api\/rooms\/([^/]+)\/search$/);
+        if (searchMatch && method === "GET") {
+          const roomId = decodeURIComponent(searchMatch[1]);
+          const perm = await checkRoomPermission(env, currentUser.uid, roomId);
+          if (!perm.ok) return errorResponse(perm.message, perm.status);
+
+          const q = url.searchParams.get("q") || "";
+          const stub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
+          return stub.fetch(
+            `https://internal/internal/search?q=${encodeURIComponent(q)}`
           );
         }
 
@@ -291,7 +438,7 @@ export default {
           if (!q) return jsonResponse({ users: [] });
 
           const rows = await env.DB.prepare(
-            `SELECT id, username, nickname, avatar_color FROM users
+            `SELECT id, username, nickname, avatar_color, avatar_url FROM users
              WHERE id != ? AND (LOWER(username) LIKE ? OR LOWER(nickname) LIKE ?)
              LIMIT 20`
           )
@@ -303,7 +450,7 @@ export default {
 
         if (path === "/api/friends" && method === "GET") {
           const accepted = await env.DB.prepare(
-            `SELECT u.id AS uid, u.username, u.nickname, u.avatar_color AS avatarColor
+            `SELECT u.id AS uid, u.username, u.nickname, u.avatar_color AS avatarColor, u.avatar_url AS avatarUrl
              FROM friendships f
              JOIN users u ON (
                CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END = u.id
@@ -315,7 +462,7 @@ export default {
             .all();
 
           const incoming = await env.DB.prepare(
-            `SELECT u.id AS uid, u.username, u.nickname, u.avatar_color AS avatarColor, f.created_at AS createdAt
+            `SELECT u.id AS uid, u.username, u.nickname, u.avatar_color AS avatarColor, u.avatar_url AS avatarUrl, f.created_at AS createdAt
              FROM friendships f
              JOIN users u ON f.requester_id = u.id
              WHERE f.addressee_id = ? AND f.status = 'pending'
@@ -376,7 +523,7 @@ export default {
              VALUES (?, ?, 'pending', ?, ?)`
           )
             .bind(currentUser.uid, targetId, now, now)
-          .run();
+            .run();
 
           ctx.waitUntil(
             pushInboxEvent(env, targetId, {
@@ -548,7 +695,7 @@ export default {
           if (!isMember) return errorResponse("你不是该群成员", 403);
 
           const members = await env.DB.prepare(
-            `SELECT u.id AS uid, u.username, u.nickname, u.avatar_color AS avatarColor,
+            `SELECT u.id AS uid, u.username, u.nickname, u.avatar_color AS avatarColor, u.avatar_url AS avatarUrl,
                     gm.role, gm.muted_until AS mutedUntil
              FROM group_members gm
              JOIN users u ON u.id = gm.user_id
