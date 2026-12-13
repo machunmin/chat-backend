@@ -1,0 +1,673 @@
+import { DurableObject } from "cloudflare:workers";
+import type { Env } from "./types";
+
+interface RoomUserAttachment {
+  uid: string;
+  username: string;
+  nickname: string;
+  avatarColor: string;
+  roomId: string;
+  roomType: "dm" | "group";
+  roomName: string;
+  targetId: string;
+}
+
+interface ChatMessageRow {
+  id: number;
+  client_msg_id: string;
+  uid: string;
+  username: string;
+  nickname: string;
+  avatar_color: string;
+  msg_type: string;
+  content: string;
+  file_name: string;
+  reply_to_id: number | null;
+  reply_to_preview: string;
+  reply_to_name: string;
+  mentions: string;
+  is_recalled: number;
+  created_at: number;
+}
+
+interface InboxNotifyBody {
+  roomId: string;
+  roomType: "dm" | "group";
+  targetId: string;
+  displayName: string;
+  avatarColor: string;
+  lastMsg: string;
+  lastSender: string;
+  lastTime: number;
+  incrementUnread: boolean;
+  isMentioned: boolean;
+  senderId: string;
+}
+
+// =========================================================================
+// 1. ChatRoom: 群聊 / 私聊房间 Durable Object
+// =========================================================================
+export class ChatRoom extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          client_msg_id TEXT DEFAULT '',
+          uid TEXT NOT NULL,
+          username TEXT NOT NULL,
+          nickname TEXT NOT NULL,
+          avatar_color TEXT NOT NULL DEFAULT '#5865F2',
+          msg_type TEXT NOT NULL DEFAULT 'text',
+          content TEXT NOT NULL,
+          file_name TEXT DEFAULT '',
+          reply_to_id INTEGER,
+          reply_to_preview TEXT DEFAULT '',
+          reply_to_name TEXT DEFAULT '',
+          mentions TEXT DEFAULT '[]',
+          is_recalled INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL
+        );
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS read_cursors (
+          uid TEXT PRIMARY KEY,
+          last_read_id INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    // 1) 内部接口：分页查询历史消息
+    if (url.pathname === "/internal/history") {
+      const beforeId = Number(url.searchParams.get("beforeId") || Number.MAX_SAFE_INTEGER);
+      const limit = Math.min(Number(url.searchParams.get("limit") || 30), 100);
+      const rows = this.ctx.storage.sql
+        .exec(`SELECT * FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?`, beforeId, limit)
+        .toArray() as unknown as ChatMessageRow[];
+      return Response.json({ messages: rows.reverse() });
+    }
+
+    // 2) 内部接口：接收系统通知与踢人指令
+    if (url.pathname === "/internal/system" && request.method === "POST") {
+      const body = (await request.json()) as {
+        content: string;
+        kickUid?: string;
+        roomId?: string;
+      };
+
+      if (body.content) {
+        const now = Date.now();
+        const row = this.ctx.storage.sql
+          .exec(
+            `INSERT INTO messages (uid, username, nickname, avatar_color, msg_type, content, created_at)
+             VALUES ('system', 'system', '系统通知', '#747f8d', 'system', ?, ?) RETURNING *`,
+            body.content,
+            now
+          )
+          .one();
+        this.broadcast({ event: "message", data: row });
+      }
+
+      if (body.kickUid) {
+        const targetSockets = this.ctx.getWebSockets(body.kickUid);
+        for (const ws of targetSockets) {
+          try {
+            ws.send(JSON.stringify({ event: "kicked", roomId: body.roomId || "" }));
+            ws.close(4003, "Removed from group");
+          } catch {
+            // ignore
+          }
+        }
+        this.broadcastPresence();
+      }
+
+      return Response.json({ ok: true });
+    }
+
+    // 3) WebSocket 升级连接
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+
+    const uid = url.searchParams.get("uid") || "";
+    const username = url.searchParams.get("username") || "";
+    const nickname = url.searchParams.get("nickname") || "用户";
+    const avatarColor = url.searchParams.get("avatarColor") || "#5865F2";
+    const roomId = url.searchParams.get("roomId") || "";
+    const roomType = (url.searchParams.get("roomType") || "dm") as "dm" | "group";
+    const roomName = url.searchParams.get("roomName") || "聊天室";
+    const targetId = url.searchParams.get("targetId") || "";
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    this.ctx.acceptWebSocket(server, [uid]);
+    const attachment: RoomUserAttachment = {
+      uid,
+      username,
+      nickname,
+      avatarColor,
+      roomId,
+      roomType,
+      roomName,
+      targetId,
+    };
+    server.serializeAttachment(attachment);
+
+    const history = this.ctx.storage.sql
+      .exec(`SELECT * FROM messages ORDER BY id DESC LIMIT 40`)
+      .toArray()
+      .reverse();
+
+    const cursors = this.ctx.storage.sql.exec(`SELECT uid, last_read_id FROM read_cursors`).toArray();
+
+    server.send(
+      JSON.stringify({
+        event: "history",
+        roomId,
+        data: history,
+        readCursors: cursors,
+      })
+    );
+
+    this.broadcastPresence();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    if (typeof message !== "string") return;
+    const user = ws.deserializeAttachment() as RoomUserAttachment | null;
+    if (!user) return;
+
+    let payload: any;
+    try {
+      payload = JSON.parse(message);
+    } catch {
+      return;
+    }
+
+    // 1) 心跳保活
+    if (payload.event === "ping") {
+      ws.send(JSON.stringify({ event: "pong" }));
+      return;
+    }
+
+    // 2) 正在输入状态
+    if (payload.event === "typing") {
+      this.broadcast(
+        {
+          event: "typing",
+          roomId: user.roomId,
+          uid: user.uid,
+          nickname: user.nickname,
+        },
+        ws
+      );
+      return;
+    }
+
+    // 3) 已读回执
+    if (payload.event === "read") {
+      const lastReadId = Number(payload.lastReadId || 0);
+      if (lastReadId > 0) {
+        const now = Date.now();
+        this.ctx.storage.sql.exec(
+          `INSERT INTO read_cursors (uid, last_read_id, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET
+             last_read_id = MAX(read_cursors.last_read_id, excluded.last_read_id),
+             updated_at = excluded.updated_at`,
+          user.uid,
+          lastReadId,
+          now
+        );
+        this.broadcast(
+          {
+            event: "read_receipt",
+            roomId: user.roomId,
+            uid: user.uid,
+            lastReadId,
+          },
+          ws
+        );
+      }
+      return;
+    }
+
+    // 4) 发送消息（支持文本与前端压缩后的 Base64 图片）
+    if (payload.event === "send") {
+      if (user.roomType === "group") {
+        const member = await this.env.DB.prepare(
+          `SELECT role, muted_until FROM group_members WHERE group_id = ? AND user_id = ?`
+        )
+          .bind(user.targetId, user.uid)
+          .first<{ role: string; muted_until: number }>();
+
+        if (!member) {
+          ws.send(JSON.stringify({ event: "error", message: "你已不在该群聊中" }));
+          return;
+        }
+        if (member.muted_until > Date.now()) {
+          const remainMin = Math.ceil((member.muted_until - Date.now()) / 60000);
+          ws.send(JSON.stringify({ event: "error", message: `你已被禁言，剩余约 ${remainMin} 分钟` }));
+          return;
+        }
+      }
+
+      const msgType = ["text", "image", "file"].includes(payload.msgType) ? payload.msgType : "text";
+      const rawContent = String(payload.content || "").trim();
+      const maxLen = msgType === "image" && rawContent.startsWith("data:image/") ? 200_000 : 5000;
+      const content = rawContent.slice(0, maxLen);
+      if (!content) return;
+
+      const fileName = String(payload.fileName || "").slice(0, 120);
+      const clientMsgId = String(payload.clientMsgId || "").slice(0, 64);
+      const mentions: string[] = Array.isArray(payload.mentions) ? payload.mentions.slice(0, 50) : [];
+
+      let replyToId: number | null = null;
+      let replyToPreview = "";
+      let replyToName = "";
+      if (payload.replyToId) {
+        const quoted = this.ctx.storage.sql
+          .exec(`SELECT id, nickname, msg_type, content, is_recalled FROM messages WHERE id = ?`, Number(payload.replyToId))
+          .toArray()[0] as unknown as ChatMessageRow | undefined;
+        if (quoted) {
+          replyToId = quoted.id;
+          replyToName = quoted.nickname;
+          if (quoted.is_recalled) {
+            replyToPreview = "[原消息已撤回]";
+          } else if (quoted.msg_type === "image") {
+            replyToPreview = "[图片]";
+          } else if (quoted.msg_type === "file") {
+            replyToPreview = "[文件]";
+          } else {
+            replyToPreview = quoted.content.slice(0, 60);
+          }
+        }
+      }
+
+      const now = Date.now();
+      const inserted = this.ctx.storage.sql
+        .exec(
+          `INSERT INTO messages (
+            client_msg_id, uid, username, nickname, avatar_color,
+            msg_type, content, file_name,
+            reply_to_id, reply_to_preview, reply_to_name,
+            mentions, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+          clientMsgId,
+          user.uid,
+          user.username,
+          user.nickname,
+          user.avatarColor,
+          msgType,
+          content,
+          fileName,
+          replyToId,
+          replyToPreview,
+          replyToName,
+          JSON.stringify(mentions),
+          now
+        )
+        .one() as unknown as ChatMessageRow;
+
+      this.broadcast({ event: "message", roomId: user.roomId, data: inserted });
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO read_cursors (uid, last_read_id, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET last_read_id = excluded.last_read_id, updated_at = excluded.updated_at`,
+        user.uid,
+        inserted.id,
+        now
+      );
+
+      const previewText =
+        msgType === "image" ? "[图片]" : msgType === "file" ? `[文件] ${fileName}` : content.slice(0, 50);
+
+      this.ctx.waitUntil(this.dispatchInboxNotifications(user, previewText, now, mentions));
+      return;
+    }
+
+    // 5) 撤回消息（限 2 分钟内，或群主/管理员可撤回群内消息）
+    if (payload.event === "recall") {
+      const msgId = Number(payload.msgId);
+      if (!msgId) return;
+
+      const targetMsg = this.ctx.storage.sql
+        .exec(`SELECT * FROM messages WHERE id = ?`, msgId)
+        .toArray()[0] as unknown as ChatMessageRow | undefined;
+
+      if (!targetMsg || targetMsg.is_recalled === 1) return;
+
+      let canRecall = targetMsg.uid === user.uid && Date.now() - targetMsg.created_at <= 120_000;
+
+      if (!canRecall && user.roomType === "group") {
+        const member = await this.env.DB.prepare(
+          `SELECT role FROM group_members WHERE group_id = ? AND user_id = ?`
+        )
+          .bind(user.targetId, user.uid)
+          .first<{ role: string }>();
+        if (member && (member.role === "owner" || member.role === "admin")) {
+          canRecall = true;
+        }
+      }
+
+      if (!canRecall) {
+        ws.send(JSON.stringify({ event: "error", message: "超过 2 分钟或无权撤回该消息" }));
+        return;
+      }
+
+      this.ctx.storage.sql.exec(
+        `UPDATE messages SET is_recalled = 1, content = '', file_name = '' WHERE id = ?`,
+        msgId
+      );
+
+      this.broadcast({
+        event: "recalled",
+        roomId: user.roomId,
+        msgId,
+        byUid: user.uid,
+        byName: user.nickname,
+      });
+    }
+  }
+
+  async webSocketClose() {
+    this.broadcastPresence();
+  }
+
+  async webSocketError() {
+    this.broadcastPresence();
+  }
+
+  private broadcastPresence() {
+    const sockets = this.ctx.getWebSockets();
+    const onlineMap = new Map<string, { uid: string; nickname: string; avatarColor: string }>();
+    for (const ws of sockets) {
+      const att = ws.deserializeAttachment() as RoomUserAttachment | null;
+      if (att && att.uid) {
+        onlineMap.set(att.uid, {
+          uid: att.uid,
+          nickname: att.nickname,
+          avatarColor: att.avatarColor,
+        });
+      }
+    }
+    this.broadcast({
+      event: "presence",
+      onlineCount: onlineMap.size,
+      users: Array.from(onlineMap.values()),
+    });
+  }
+
+  private broadcast(data: unknown, excludeWs?: WebSocket) {
+    const text = JSON.stringify(data);
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === excludeWs) continue;
+      try {
+        ws.send(text);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async dispatchInboxNotifications(
+    sender: RoomUserAttachment,
+    previewText: string,
+    timestamp: number,
+    mentions: string[]
+  ) {
+    const activeUidsInRoom = new Set<string>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as RoomUserAttachment | null;
+      if (att?.uid) activeUidsInRoom.add(att.uid);
+    }
+
+    if (sender.roomType === "dm") {
+      const peerId = sender.targetId;
+      const peer = await this.env.DB.prepare(
+        `SELECT nickname, avatar_color FROM users WHERE id = ?`
+      )
+        .bind(peerId)
+        .first<{ nickname: string; avatar_color: string }>();
+
+      const tasks: Promise<unknown>[] = [];
+
+      if (peerId !== sender.uid) {
+        const inboxStub = this.env.USER_INBOX.get(this.env.USER_INBOX.idFromName(peerId));
+        const body: InboxNotifyBody = {
+          roomId: sender.roomId,
+          roomType: "dm",
+          targetId: sender.uid,
+          displayName: sender.nickname,
+          avatarColor: sender.avatarColor,
+          lastMsg: previewText,
+          lastSender: sender.nickname,
+          lastTime: timestamp,
+          incrementUnread: !activeUidsInRoom.has(peerId),
+          isMentioned: false,
+          senderId: sender.uid,
+        };
+        tasks.push(
+          inboxStub.fetch("https://internal/notify", {
+            method: "POST",
+            body: JSON.stringify(body),
+          })
+        );
+      }
+
+      const senderInbox = this.env.USER_INBOX.get(this.env.USER_INBOX.idFromName(sender.uid));
+      const senderBody: InboxNotifyBody = {
+        roomId: sender.roomId,
+        roomType: "dm",
+        targetId: peerId,
+        displayName: peer?.nickname || sender.roomName,
+        avatarColor: peer?.avatar_color || "#5865F2",
+        lastMsg: previewText,
+        lastSender: sender.nickname,
+        lastTime: timestamp,
+        incrementUnread: false,
+        isMentioned: false,
+        senderId: sender.uid,
+      };
+      tasks.push(
+        senderInbox.fetch("https://internal/notify", {
+          method: "POST",
+          body: JSON.stringify(senderBody),
+        })
+      );
+
+      await Promise.allSettled(tasks);
+      return;
+    }
+
+    const membersRes = await this.env.DB.prepare(
+      `SELECT user_id FROM group_members WHERE group_id = ?`
+    )
+      .bind(sender.targetId)
+      .all<{ user_id: string }>();
+
+    const groupInfo = await this.env.DB.prepare(`SELECT name FROM groups WHERE id = ?`)
+      .bind(sender.targetId)
+      .first<{ name: string }>();
+
+    const groupName = groupInfo?.name || sender.roomName;
+    const mentionAll = mentions.includes("all");
+
+    const tasks = membersRes.results.map((m) => {
+      const uid = m.user_id;
+      const isSender = uid === sender.uid;
+      const inRoom = activeUidsInRoom.has(uid);
+      const isMentioned = !isSender && !inRoom && (mentionAll || mentions.includes(uid));
+
+      const inboxStub = this.env.USER_INBOX.get(this.env.USER_INBOX.idFromName(uid));
+      const body: InboxNotifyBody = {
+        roomId: sender.roomId,
+        roomType: "group",
+        targetId: sender.targetId,
+        displayName: groupName,
+        avatarColor: "#3BA55C",
+        lastMsg: previewText,
+        lastSender: sender.nickname,
+        lastTime: timestamp,
+        incrementUnread: !isSender && !inRoom,
+        isMentioned,
+        senderId: sender.uid,
+      };
+      return inboxStub.fetch("https://internal/notify", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    });
+
+    await Promise.allSettled(tasks);
+  }
+}
+
+// =========================================================================
+// 2. UserInbox: 用户全局信箱 Durable Object
+// =========================================================================
+export class UserInbox extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS conversations (
+          room_id TEXT PRIMARY KEY,
+          room_type TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          avatar_color TEXT NOT NULL DEFAULT '#5865F2',
+          last_msg TEXT NOT NULL DEFAULT '',
+          last_sender TEXT NOT NULL DEFAULT '',
+          last_time INTEGER NOT NULL DEFAULT 0,
+          unread_count INTEGER NOT NULL DEFAULT 0,
+          mention_count INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/notify" && request.method === "POST") {
+      const body = (await request.json()) as InboxNotifyBody;
+      const addUnread = body.incrementUnread ? 1 : 0;
+      const addMention = body.isMentioned ? 1 : 0;
+
+      const updated = this.ctx.storage.sql
+        .exec(
+          `INSERT INTO conversations (
+            room_id, room_type, target_id, display_name, avatar_color,
+            last_msg, last_sender, last_time, unread_count, mention_count
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(room_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            avatar_color = excluded.avatar_color,
+            last_msg = excluded.last_msg,
+            last_sender = excluded.last_sender,
+            last_time = excluded.last_time,
+            unread_count = conversations.unread_count + ?,
+            mention_count = conversations.mention_count + ?
+          RETURNING *`,
+          body.roomId,
+          body.roomType,
+          body.targetId,
+          body.displayName,
+          body.avatarColor,
+          body.lastMsg,
+          body.lastSender,
+          body.lastTime,
+          addUnread,
+          addMention,
+          addUnread,
+          addMention
+        )
+        .one();
+
+      this.broadcast({
+        event: "conversation_update",
+        data: updated,
+        playSound: body.incrementUnread,
+        isMentioned: body.isMentioned,
+        senderName: body.lastSender,
+      });
+
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/push-event" && request.method === "POST") {
+      const payload = await request.json();
+      this.broadcast(payload);
+      return Response.json({ ok: true });
+    }
+
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    this.ctx.acceptWebSocket(server);
+
+    const conversations = this.ctx.storage.sql
+      .exec(`SELECT * FROM conversations ORDER BY last_time DESC`)
+      .toArray();
+
+    server.send(
+      JSON.stringify({
+        event: "inbox_init",
+        conversations,
+      })
+    );
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    if (typeof message !== "string") return;
+
+    let payload: any;
+    try {
+      payload = JSON.parse(message);
+    } catch {
+      return;
+    }
+
+    if (payload.event === "ping") {
+      ws.send(JSON.stringify({ event: "pong" }));
+      return;
+    }
+
+    if (payload.event === "mark_read" && payload.roomId) {
+      this.ctx.storage.sql.exec(
+        `UPDATE conversations SET unread_count = 0, mention_count = 0 WHERE room_id = ?`,
+        String(payload.roomId)
+      );
+      this.broadcast({
+        event: "unread_cleared",
+        roomId: String(payload.roomId),
+      });
+    }
+  }
+
+  private broadcast(data: unknown) {
+    const text = JSON.stringify(data);
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.send(text);
+      } catch {
+        // ignore
+      }
+    }
+  }
+              }
