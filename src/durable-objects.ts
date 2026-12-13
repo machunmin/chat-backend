@@ -160,10 +160,22 @@ export class ChatRoom extends DurableObject<Env> {
     };
     server.serializeAttachment(attachment);
 
-    const history = this.ctx.storage.sql
+    // 限制单次 WebSocket 历史推送总体积不超过 600KB（防止多张图片/语音超过 Cloudflare 1MB 上限导致断开）
+    const allRows = this.ctx.storage.sql
       .exec(`SELECT * FROM messages ORDER BY id DESC LIMIT 40`)
-      .toArray()
-      .reverse();
+      .toArray();
+    const safeRows = [];
+    let totalBytes = 0;
+    for (const row of allRows) {
+      const rowSize = JSON.stringify(row).length;
+      if (safeRows.length > 0 && totalBytes + rowSize > 600_000) {
+        break;
+      }
+      safeRows.push(row);
+      totalBytes += rowSize;
+    }
+    const history = safeRows.reverse();
+    const hasMore = allRows.length === 40 || safeRows.length < allRows.length;
 
     const cursors = this.ctx.storage.sql.exec(`SELECT uid, last_read_id FROM read_cursors`).toArray();
 
@@ -172,6 +184,7 @@ export class ChatRoom extends DurableObject<Env> {
         event: "history",
         roomId,
         data: history,
+        hasMore,
         readCursors: cursors,
       })
     );
@@ -192,13 +205,11 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // 1) 心跳保活
     if (payload.event === "ping") {
       ws.send(JSON.stringify({ event: "pong" }));
       return;
     }
 
-    // 2) 正在输入状态
     if (payload.event === "typing") {
       this.broadcast(
         {
@@ -212,7 +223,6 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // 3) 已读回执
     if (payload.event === "read") {
       const lastReadId = Number(payload.lastReadId || 0);
       if (lastReadId > 0) {
@@ -240,7 +250,6 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // 4) 发送消息（支持文本、压缩图片、低码率语音）
     if (payload.event === "send") {
       if (user.roomType === "group") {
         const member = await this.env.DB.prepare(
@@ -345,7 +354,6 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // 5) 撤回消息
     if (payload.event === "recall") {
       const msgId = Number(payload.msgId);
       if (!msgId) return;
@@ -612,6 +620,19 @@ export class UserInbox extends DurableObject<Env> {
         senderName: body.lastSender,
       });
 
+      return Response.json({ ok: true });
+    }
+
+    // 内部接口：删除会话卡片（删好友/退群/被踢时调用）
+    if (url.pathname === "/remove-conversation" && request.method === "POST") {
+      const body = (await request.json()) as { roomId?: string };
+      if (body.roomId) {
+        this.ctx.storage.sql.exec(`DELETE FROM conversations WHERE room_id = ?`, body.roomId);
+        this.broadcast({
+          event: "conversation_removed",
+          roomId: body.roomId,
+        });
+      }
       return Response.json({ ok: true });
     }
 
