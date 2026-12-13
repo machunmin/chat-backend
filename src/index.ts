@@ -320,7 +320,7 @@ export default {
           const avatarColor = /^#[0-9a-fA-F]{6}$/.test(String(body.avatarColor || ""))
             ? String(body.avatarColor)
             : currentUser.avatarColor;
-          let avatarUrl = String(body.avatarUrl || "").trim();
+          const avatarUrl = String(body.avatarUrl || "").trim();
           if (avatarUrl && (!avatarUrl.startsWith("data:image/") || avatarUrl.length > 150_000)) {
             return errorResponse("头像图片格式无效或体积过大");
           }
@@ -353,7 +353,47 @@ export default {
           });
         }
 
-        // WebRTC 全局拒接信令（对方在首页弹窗点击拒接时调用）
+        // 获取 WebRTC TURN/STUN 中继服务器凭证（由 Worker 安全代理请求 Turnix.io）
+        if (path === "/api/rtc/ice" && method === "GET") {
+          const fallbackIce = [
+            { urls: "stun:stun.l.google.com:19302" },
+            { urls: "stun:stun.cloudflare.com:3478" },
+          ];
+          const turnixToken = (env.TURNIX_TOKEN || "").trim();
+          if (!turnixToken) {
+            return jsonResponse({ iceServers: fallbackIce, hasTurn: false });
+          }
+
+          try {
+            const clientIp = request.headers.get("CF-Connecting-IP") || "";
+            const reqHeaders: HeadersInit = {
+              "Authorization": `Bearer ${turnixToken}`,
+              "Content-Type": "application/json",
+            };
+            if (clientIp) {
+              reqHeaders["X-TURN-CLIENT-IP"] = clientIp;
+            }
+
+            const turnixRes = await fetch("https://turnix.io/api/v1/credentials/ice", {
+              method: "POST",
+              headers: reqHeaders,
+              body: JSON.stringify({ ttl: 3600 }),
+            });
+
+            if (turnixRes.ok) {
+              const turnixData = (await turnixRes.json()) as { iceServers?: unknown[] };
+              if (Array.isArray(turnixData.iceServers) && turnixData.iceServers.length > 0) {
+                return jsonResponse({ iceServers: turnixData.iceServers, hasTurn: true });
+              }
+            }
+          } catch {
+            // Turnix 临时不可用时降级使用 STUN
+          }
+
+          return jsonResponse({ iceServers: fallbackIce, hasTurn: false });
+        }
+
+        // WebRTC 全局拒接信令
         if (path === "/api/rtc/reject" && method === "POST") {
           const body = (await request.json()) as { roomId?: string };
           const roomId = String(body.roomId || "");
@@ -376,7 +416,7 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        // 置顶 / 取消置顶会话 (POST /api/conversations/:roomId/pin)
+        // 置顶 / 取消置顶会话
         const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin$/);
         if (pinConvMatch && method === "POST") {
           const roomId = decodeURIComponent(pinConvMatch[1]);
@@ -393,7 +433,7 @@ export default {
           });
         }
 
-        // 清理无效会话记录 (DELETE /api/conversations/:roomId)
+        // 清理无效会话记录
         const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
         if (delConvMatch && method === "DELETE") {
           const roomId = decodeURIComponent(delConvMatch[1]);
