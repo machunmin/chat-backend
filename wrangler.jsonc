@@ -4,7 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-01-01",
   "vars": {
-    "GITHUB_OWNER": "你的GitHub用户名",
+    "GITHUB_OWNER": "machunmin",
     "GITHUB_REPO": "chat-frontend",
     "GITHUB_BRANCH": "main"
   },
