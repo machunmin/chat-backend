@@ -10,6 +10,7 @@ export interface Env {
   GITHUB_TOKEN?: string;
   JWT_SECRET?: string;
   REGISTER_CODE?: string;
+  TURNIX_TOKEN?: string;
 }
 
 export interface JWTPayload {
