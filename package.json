@@ -1,0 +1,14 @@
+{
+  "name": "cloudflare-github-chat",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.0.0"
+  }
+}
