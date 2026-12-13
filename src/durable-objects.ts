@@ -240,7 +240,7 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // 4) 发送消息（支持文本与前端压缩后的 Base64 图片）
+    // 4) 发送消息（支持文本、压缩图片、低码率语音）
     if (payload.event === "send") {
       if (user.roomType === "group") {
         const member = await this.env.DB.prepare(
@@ -260,9 +260,12 @@ export class ChatRoom extends DurableObject<Env> {
         }
       }
 
-      const msgType = ["text", "image", "file"].includes(payload.msgType) ? payload.msgType : "text";
+      const msgType = ["text", "image", "audio", "file"].includes(payload.msgType) ? payload.msgType : "text";
       const rawContent = String(payload.content || "").trim();
-      const maxLen = msgType === "image" && rawContent.startsWith("data:image/") ? 200_000 : 5000;
+      const isInlineMedia =
+        (msgType === "image" && rawContent.startsWith("data:image/")) ||
+        (msgType === "audio" && rawContent.startsWith("data:audio/"));
+      const maxLen = isInlineMedia ? 300_000 : 5000;
       const content = rawContent.slice(0, maxLen);
       if (!content) return;
 
@@ -284,6 +287,8 @@ export class ChatRoom extends DurableObject<Env> {
             replyToPreview = "[原消息已撤回]";
           } else if (quoted.msg_type === "image") {
             replyToPreview = "[图片]";
+          } else if (quoted.msg_type === "audio") {
+            replyToPreview = "[语音]";
           } else if (quoted.msg_type === "file") {
             replyToPreview = "[文件]";
           } else {
@@ -328,13 +333,19 @@ export class ChatRoom extends DurableObject<Env> {
       );
 
       const previewText =
-        msgType === "image" ? "[图片]" : msgType === "file" ? `[文件] ${fileName}` : content.slice(0, 50);
+        msgType === "image"
+          ? "[图片]"
+          : msgType === "audio"
+            ? "[语音]"
+            : msgType === "file"
+              ? `[文件] ${fileName}`
+              : content.slice(0, 50);
 
       this.ctx.waitUntil(this.dispatchInboxNotifications(user, previewText, now, mentions));
       return;
     }
 
-    // 5) 撤回消息（限 2 分钟内，或群主/管理员可撤回群内消息）
+    // 5) 撤回消息
     if (payload.event === "recall") {
       const msgId = Number(payload.msgId);
       if (!msgId) return;
@@ -670,4 +681,4 @@ export class UserInbox extends DurableObject<Env> {
       }
     }
   }
-              }
+}
