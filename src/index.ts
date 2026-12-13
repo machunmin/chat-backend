@@ -2,6 +2,7 @@ import type { Env, JWTPayload } from "./types";
 import {
   errorResponse,
   fetchFromGitHub,
+  generateAppIconPng,
   hashPassword,
   jsonResponse,
   makeDmRoomId,
@@ -102,6 +103,21 @@ export default {
       const url = new URL(request.url);
       const path = url.pathname;
       const method = request.method;
+
+      // =====================================================================
+      // 0. PWA 桌面应用图标 (/icon-192.png, /icon-512.png)
+      // =====================================================================
+      if (method === "GET" && (path === "/icon-192.png" || path === "/icon-512.png")) {
+        const size = path === "/icon-512.png" ? 512 : 192;
+        const png = await generateAppIconPng(size);
+        return new Response(png.buffer as ArrayBuffer, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "Cache-Control": "public, max-age=86400",
+          },
+        });
+      }
 
       // =====================================================================
       // 1. WebSocket 网关：个人信箱 (/ws/inbox) 与 聊天房间 (/ws/room)
@@ -306,7 +322,6 @@ export default {
           });
         }
 
-        // 修改个人昵称与头像
         if (path === "/api/auth/profile" && method === "POST") {
           const body = (await request.json()) as {
             nickname?: string;
@@ -353,7 +368,6 @@ export default {
           });
         }
 
-        // 获取 WebRTC TURN/STUN 中继服务器凭证（由 Worker 安全代理请求 Turnix.io）
         if (path === "/api/rtc/ice" && method === "GET") {
           const fallbackIce = [
             { urls: "stun:stun.l.google.com:19302" },
@@ -387,13 +401,12 @@ export default {
               }
             }
           } catch {
-            // Turnix 临时不可用时降级使用 STUN
+            // 降级使用 STUN
           }
 
           return jsonResponse({ iceServers: fallbackIce, hasTurn: false });
         }
 
-        // WebRTC 全局拒接信令
         if (path === "/api/rtc/reject" && method === "POST") {
           const body = (await request.json()) as { roomId?: string };
           const roomId = String(body.roomId || "");
@@ -416,7 +429,6 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        // 置顶 / 取消置顶会话
         const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin$/);
         if (pinConvMatch && method === "POST") {
           const roomId = decodeURIComponent(pinConvMatch[1]);
@@ -433,7 +445,6 @@ export default {
           });
         }
 
-        // 清理无效会话记录
         const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
         if (delConvMatch && method === "DELETE") {
           const roomId = decodeURIComponent(delConvMatch[1]);
@@ -441,9 +452,6 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        // ===================================================================
-        // 3. 房间历史消息分页加载 & 关键词搜索
-        // ===================================================================
         const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history$/);
         if (historyMatch && method === "GET") {
           const roomId = decodeURIComponent(historyMatch[1]);
@@ -470,9 +478,6 @@ export default {
           );
         }
 
-        // ===================================================================
-        // 4. 搜索用户 & 好友系统 (/api/users/*, /api/friends*)
-        // ===================================================================
         if (path === "/api/users/search" && method === "GET") {
           const q = (url.searchParams.get("q") || "").trim().toLowerCase();
           if (!q) return jsonResponse({ users: [] });
@@ -636,9 +641,6 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        // ===================================================================
-        // 5. 群组管理 (/api/groups*)
-        // ===================================================================
         if (path === "/api/groups" && method === "GET") {
           const rows = await env.DB.prepare(
             `SELECT g.id, g.name, g.owner_id AS ownerId, g.notice, g.invite_code AS inviteCode,
@@ -936,7 +938,7 @@ export default {
       }
 
       // =====================================================================
-      // 6. 静态前端页面：从 GitHub 仓库实时拉取 (index.html / style.css / app.js)
+      // 6. 静态前端页面：从 GitHub 仓库实时拉取
       // =====================================================================
       if (method === "GET") {
         return fetchFromGitHub(request, env, ctx, path);
