@@ -93,13 +93,34 @@ export class ChatRoom extends DurableObject<Env> {
       return Response.json({ messages: rows.reverse() });
     }
 
-    // 2) 内部接口：接收系统通知与踢人指令
+    // 2) 内部接口：关键词搜索聊天记录
+    if (url.pathname === "/internal/search") {
+      const q = (url.searchParams.get("q") || "").trim();
+      if (!q) return Response.json({ messages: [] });
+      const rows = this.ctx.storage.sql
+        .exec(
+          `SELECT * FROM messages
+           WHERE is_recalled = 0 AND msg_type = 'text' AND content LIKE ?
+           ORDER BY id DESC LIMIT 30`,
+          `%${q}%`
+        )
+        .toArray() as unknown as ChatMessageRow[];
+      return Response.json({ messages: rows });
+    }
+
+    // 3) 内部接口：接收系统通知、踢人或外部挂断信令
     if (url.pathname === "/internal/system" && request.method === "POST") {
       const body = (await request.json()) as {
-        content: string;
+        content?: string;
         kickUid?: string;
         roomId?: string;
+        rtcEvent?: Record<string, unknown>;
       };
+
+      if (body.rtcEvent) {
+        this.broadcast(body.rtcEvent);
+        return Response.json({ ok: true });
+      }
 
       if (body.content) {
         const now = Date.now();
@@ -130,7 +151,7 @@ export class ChatRoom extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
-    // 3) WebSocket 升级连接
+    // 4) WebSocket 升级连接
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("Expected WebSocket", { status: 426 });
     }
@@ -160,7 +181,6 @@ export class ChatRoom extends DurableObject<Env> {
     };
     server.serializeAttachment(attachment);
 
-    // 限制单次 WebSocket 历史推送总体积不超过 600KB（防止多张图片/语音超过 Cloudflare 1MB 上限导致断开）
     const allRows = this.ctx.storage.sql
       .exec(`SELECT * FROM messages ORDER BY id DESC LIMIT 40`)
       .toArray();
@@ -207,6 +227,53 @@ export class ChatRoom extends DurableObject<Env> {
 
     if (payload.event === "ping") {
       ws.send(JSON.stringify({ event: "pong" }));
+      return;
+    }
+
+    // WebRTC 1对1 音视频通话信令转发
+    if (typeof payload.event === "string" && payload.event.startsWith("rtc_")) {
+      if (user.roomType !== "dm") return;
+
+      const signalPacket = {
+        ...payload,
+        roomId: user.roomId,
+        fromUid: user.uid,
+        fromName: user.nickname,
+        avatarColor: user.avatarColor,
+      };
+      this.broadcast(signalPacket, ws);
+
+      // 若对方当前不在该私聊房间内，通过 UserInbox 推送全局来电提醒/取消提醒
+      const peerSockets = this.ctx.getWebSockets(user.targetId);
+      if (peerSockets.length === 0) {
+        if (payload.event === "rtc_invite") {
+          const inboxStub = this.env.USER_INBOX.get(this.env.USER_INBOX.idFromName(user.targetId));
+          this.ctx.waitUntil(
+            inboxStub.fetch("https://internal/push-event", {
+              method: "POST",
+              body: JSON.stringify({
+                event: "incoming_call",
+                roomId: user.roomId,
+                fromUid: user.uid,
+                fromName: user.nickname,
+                avatarColor: user.avatarColor,
+                callType: payload.callType === "video" ? "video" : "audio",
+              }),
+            })
+          );
+        } else if (payload.event === "rtc_hangup") {
+          const inboxStub = this.env.USER_INBOX.get(this.env.USER_INBOX.idFromName(user.targetId));
+          this.ctx.waitUntil(
+            inboxStub.fetch("https://internal/push-event", {
+              method: "POST",
+              body: JSON.stringify({
+                event: "call_ended",
+                roomId: user.roomId,
+              }),
+            })
+          );
+        }
+      }
       return;
     }
 
@@ -568,9 +635,15 @@ export class UserInbox extends DurableObject<Env> {
           last_sender TEXT NOT NULL DEFAULT '',
           last_time INTEGER NOT NULL DEFAULT 0,
           unread_count INTEGER NOT NULL DEFAULT 0,
-          mention_count INTEGER NOT NULL DEFAULT 0
+          mention_count INTEGER NOT NULL DEFAULT 0,
+          is_pinned INTEGER NOT NULL DEFAULT 0
         );
       `);
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`);
+      } catch {
+        // 已存在 is_pinned 列则跳过
+      }
     });
   }
 
@@ -586,8 +659,8 @@ export class UserInbox extends DurableObject<Env> {
         .exec(
           `INSERT INTO conversations (
             room_id, room_type, target_id, display_name, avatar_color,
-            last_msg, last_sender, last_time, unread_count, mention_count
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            last_msg, last_sender, last_time, unread_count, mention_count, is_pinned
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
           ON CONFLICT(room_id) DO UPDATE SET
             display_name = excluded.display_name,
             avatar_color = excluded.avatar_color,
@@ -623,7 +696,48 @@ export class UserInbox extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
-    // 内部接口：删除会话卡片（删好友/退群/被踢时调用）
+    if (url.pathname === "/toggle-pin" && request.method === "POST") {
+      const body = (await request.json()) as {
+        roomId?: string;
+        roomType?: string;
+        targetId?: string;
+        displayName?: string;
+        avatarColor?: string;
+      };
+      if (!body.roomId) return Response.json({ error: "Missing roomId" }, { status: 400 });
+
+      const existing = this.ctx.storage.sql
+        .exec(`SELECT is_pinned FROM conversations WHERE room_id = ?`, body.roomId)
+        .toArray()[0] as { is_pinned: number } | undefined;
+
+      const nextPinned = existing ? (existing.is_pinned ? 0 : 1) : 1;
+
+      const row = this.ctx.storage.sql
+        .exec(
+          `INSERT INTO conversations (
+            room_id, room_type, target_id, display_name, avatar_color,
+            last_msg, last_sender, last_time, unread_count, mention_count, is_pinned
+          ) VALUES (?, ?, ?, ?, ?, '', '', ?, 0, 0, ?)
+          ON CONFLICT(room_id) DO UPDATE SET is_pinned = excluded.is_pinned
+          RETURNING *`,
+          body.roomId,
+          body.roomType || "dm",
+          body.targetId || "",
+          body.displayName || "会话",
+          body.avatarColor || "#5865F2",
+          Date.now(),
+          nextPinned
+        )
+        .one();
+
+      this.broadcast({
+        event: "conversation_pinned",
+        data: row,
+      });
+
+      return Response.json({ ok: true, isPinned: nextPinned === 1 });
+    }
+
     if (url.pathname === "/remove-conversation" && request.method === "POST") {
       const body = (await request.json()) as { roomId?: string };
       if (body.roomId) {
@@ -652,7 +766,7 @@ export class UserInbox extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server);
 
     const conversations = this.ctx.storage.sql
-      .exec(`SELECT * FROM conversations ORDER BY last_time DESC`)
+      .exec(`SELECT * FROM conversations ORDER BY is_pinned DESC, last_time DESC`)
       .toArray();
 
     server.send(
