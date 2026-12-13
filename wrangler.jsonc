@@ -6,7 +6,8 @@
   "vars": {
     "GITHUB_OWNER": "machunmin",
     "GITHUB_REPO": "chat-frontend",
-    "GITHUB_BRANCH": "main"
+    "GITHUB_BRANCH": "main",
+    "REGISTER_CODE": "3636"
   },
   "d1_databases": [
     {
