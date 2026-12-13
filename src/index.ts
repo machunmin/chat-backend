@@ -50,6 +50,14 @@ async function pushInboxEvent(env: Env, uid: string, payload: unknown) {
   });
 }
 
+async function removeInboxConversation(env: Env, uid: string, roomId: string) {
+  const stub = env.USER_INBOX.get(env.USER_INBOX.idFromName(uid));
+  await stub.fetch("https://internal/remove-conversation", {
+    method: "POST",
+    body: JSON.stringify({ roomId }),
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
@@ -226,8 +234,16 @@ export default {
           return jsonResponse({ user: currentUser });
         }
 
+        // 清理无效会话记录 (DELETE /api/conversations/:roomId)
+        const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
+        if (delConvMatch && method === "DELETE") {
+          const roomId = decodeURIComponent(delConvMatch[1]);
+          await removeInboxConversation(env, currentUser.uid, roomId);
+          return jsonResponse({ ok: true });
+        }
+
         // ===================================================================
-        // 3. 房间历史消息分页加载 (GET /api/rooms/:roomId/history)
+        // 3. 房间历史消息分页加载与权限校验 (GET /api/rooms/:roomId/history)
         // ===================================================================
         const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history$/);
         if (historyMatch && method === "GET") {
@@ -237,6 +253,17 @@ export default {
             if (!parts.includes(currentUser.uid)) {
               return errorResponse("无权查看该私聊历史", 403);
             }
+            const peerId = parts[0] === currentUser.uid ? parts[1] : parts[0];
+            const friendship = await env.DB.prepare(
+              `SELECT status FROM friendships
+               WHERE ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))
+                 AND status = 'accepted'`
+            )
+              .bind(currentUser.uid, peerId, peerId, currentUser.uid)
+              .first();
+            if (!friendship) {
+              return errorResponse("对方已不是你的好友", 403);
+            }
           } else if (roomId.startsWith("group_")) {
             const groupId = roomId.slice(6);
             const member = await env.DB.prepare(
@@ -244,7 +271,7 @@ export default {
             )
               .bind(groupId, currentUser.uid)
               .first();
-            if (!member) return errorResponse("无权查看该群历史", 403);
+            if (!member) return errorResponse("你已不在该群聊中", 403);
           } else {
             return errorResponse("Invalid roomId", 400);
           }
@@ -349,7 +376,7 @@ export default {
              VALUES (?, ?, 'pending', ?, ?)`
           )
             .bind(currentUser.uid, targetId, now, now)
-            .run();
+          .run();
 
           ctx.waitUntil(
             pushInboxEvent(env, targetId, {
@@ -409,10 +436,14 @@ export default {
           )
             .bind(currentUser.uid, friendId, friendId, currentUser.uid)
             .run();
+
+          const roomId = makeDmRoomId(currentUser.uid, friendId);
           ctx.waitUntil(
             Promise.all([
               pushInboxEvent(env, friendId, { event: "friend_refresh" }),
               pushInboxEvent(env, currentUser.uid, { event: "friend_refresh" }),
+              removeInboxConversation(env, friendId, roomId),
+              removeInboxConversation(env, currentUser.uid, roomId),
             ])
           );
           return jsonResponse({ ok: true });
@@ -604,6 +635,7 @@ export default {
                 }),
               }),
               pushInboxEvent(env, targetUid, { event: "group_refresh" }),
+              removeInboxConversation(env, targetUid, roomId),
             ])
           );
 
@@ -697,14 +729,17 @@ export default {
           }
 
           ctx.waitUntil(
-            roomStub.fetch("https://internal/internal/system", {
-              method: "POST",
-              body: JSON.stringify({
-                content: `${currentUser.nickname} 退出了群聊`,
-                kickUid: currentUser.uid,
-                roomId,
+            Promise.all([
+              roomStub.fetch("https://internal/internal/system", {
+                method: "POST",
+                body: JSON.stringify({
+                  content: `${currentUser.nickname} 退出了群聊`,
+                  kickUid: currentUser.uid,
+                  roomId,
+                }),
               }),
-            })
+              removeInboxConversation(env, currentUser.uid, roomId),
+            ])
           );
 
           return jsonResponse({ ok: true });
