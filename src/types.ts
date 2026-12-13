@@ -9,6 +9,7 @@ export interface Env {
   GITHUB_BRANCH: string;
   GITHUB_TOKEN?: string;
   JWT_SECRET?: string;
+  REGISTER_CODE?: string;
 }
 
 export interface JWTPayload {
@@ -17,4 +18,4 @@ export interface JWTPayload {
   nickname: string;
   avatarColor: string;
   exp: number;
-  }
+}
