@@ -452,6 +452,35 @@ export default {
           return jsonResponse({ ok: true });
         }
 
+        // ===================================================================
+        // 3. 房间历史消息查询、搜索 & 一键清空聊天记录
+        // ===================================================================
+        const clearMatch = path.match(/^\/api\/rooms\/([^/]+)\/clear$/);
+        if (clearMatch && method === "POST") {
+          const roomId = decodeURIComponent(clearMatch[1]);
+          const perm = await checkRoomPermission(env, currentUser.uid, roomId);
+          if (!perm.ok) return errorResponse(perm.message, perm.status);
+
+          // 若为群聊，仅群主或管理员有权清空群聊天记录
+          if (roomId.startsWith("group_")) {
+            const groupId = roomId.slice(6);
+            const member = await env.DB.prepare(
+              `SELECT role FROM group_members WHERE group_id = ? AND user_id = ?`
+            )
+              .bind(groupId, currentUser.uid)
+              .first<{ role: string }>();
+            if (!member || (member.role !== "owner" && member.role !== "admin")) {
+              return errorResponse("仅群主或管理员可清空群聊天记录", 403);
+            }
+          }
+
+          const stub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
+          return stub.fetch(
+            `https://internal/internal/clear-history?roomId=${encodeURIComponent(roomId)}`,
+            { method: "POST" }
+          );
+        }
+
         const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history$/);
         if (historyMatch && method === "GET") {
           const roomId = decodeURIComponent(historyMatch[1]);
@@ -478,6 +507,9 @@ export default {
           );
         }
 
+        // ===================================================================
+        // 4. 搜索用户 & 好友系统 (/api/users/*, /api/friends*)
+        // ===================================================================
         if (path === "/api/users/search" && method === "GET") {
           const q = (url.searchParams.get("q") || "").trim().toLowerCase();
           if (!q) return jsonResponse({ users: [] });
@@ -641,6 +673,9 @@ export default {
           return jsonResponse({ ok: true });
         }
 
+        // ===================================================================
+        // 5. 群组管理 (/api/groups*)
+        // ===================================================================
         if (path === "/api/groups" && method === "GET") {
           const rows = await env.DB.prepare(
             `SELECT g.id, g.name, g.owner_id AS ownerId, g.notice, g.invite_code AS inviteCode,
