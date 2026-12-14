@@ -45,7 +45,7 @@ interface InboxNotifyBody {
 }
 
 // =========================================================================
-// 1. ChatRoom: 群聊 / 私聊房间 Durable Object
+// 1. ChatRoom: 群聊 / 私聊房间 Durable Object（带30天自动瘦身与清空）
 // =========================================================================
 export class ChatRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -77,14 +77,43 @@ export class ChatRoom extends DurableObject<Env> {
           updated_at INTEGER NOT NULL
         );
       `);
+      // 启动时自动执行 30 天过期媒体清理（文字永远保留）
+      this.purgeExpiredMedia();
     });
+  }
+
+  // 自动清理超过 30 天的图片与语音数据，文字记录永久保留
+  private purgeExpiredMedia() {
+    try {
+      const thirtyDaysAgo = Date.now() - 30 * 86400 * 1000;
+      this.ctx.storage.sql.exec(
+        `UPDATE messages
+         SET content = '', file_name = '[已超过30天过期清理]'
+         WHERE (msg_type = 'image' OR msg_type = 'audio')
+           AND created_at < ?
+           AND content != ''`,
+        thirtyDaysAgo
+      );
+    } catch {
+      // ignore
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    // 1) 内部接口：分页查询历史消息
+    // 1) 内部接口：清空本房间聊天记录
+    if (url.pathname === "/internal/clear-history" && request.method === "POST") {
+      const roomId = url.searchParams.get("roomId") || "";
+      this.ctx.storage.sql.exec(`DELETE FROM messages;`);
+      this.ctx.storage.sql.exec(`DELETE FROM read_cursors;`);
+      this.broadcast({ event: "history_cleared", roomId });
+      return Response.json({ ok: true });
+    }
+
+    // 2) 内部接口：分页查询历史消息
     if (url.pathname === "/internal/history") {
+      this.purgeExpiredMedia();
       const beforeId = Number(url.searchParams.get("beforeId") || Number.MAX_SAFE_INTEGER);
       const limit = Math.min(Number(url.searchParams.get("limit") || 30), 100);
       const rows = this.ctx.storage.sql
@@ -93,7 +122,7 @@ export class ChatRoom extends DurableObject<Env> {
       return Response.json({ messages: rows.reverse() });
     }
 
-    // 2) 内部接口：关键词搜索聊天记录
+    // 3) 内部接口：关键词搜索聊天记录
     if (url.pathname === "/internal/search") {
       const q = (url.searchParams.get("q") || "").trim();
       if (!q) return Response.json({ messages: [] });
@@ -108,7 +137,7 @@ export class ChatRoom extends DurableObject<Env> {
       return Response.json({ messages: rows });
     }
 
-    // 3) 内部接口：接收系统通知、踢人或外部挂断信令
+    // 4) 内部接口：系统通知或外部信令
     if (url.pathname === "/internal/system" && request.method === "POST") {
       const body = (await request.json()) as {
         content?: string;
@@ -151,11 +180,12 @@ export class ChatRoom extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
-    // 4) WebSocket 升级连接
+    // 5) WebSocket 升级连接
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("Expected WebSocket", { status: 426 });
     }
 
+    this.purgeExpiredMedia();
     const uid = url.searchParams.get("uid") || "";
     const username = url.searchParams.get("username") || "";
     const nickname = url.searchParams.get("nickname") || "用户";
@@ -230,7 +260,7 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // WebRTC 1对1 音视频通话信令转发
+    // WebRTC 1对1 信令转发
     if (typeof payload.event === "string" && payload.event.startsWith("rtc_")) {
       if (user.roomType !== "dm") return;
 
@@ -243,7 +273,6 @@ export class ChatRoom extends DurableObject<Env> {
       };
       this.broadcast(signalPacket, ws);
 
-      // 若对方当前不在该私聊房间内，通过 UserInbox 推送全局来电提醒/取消提醒
       const peerSockets = this.ctx.getWebSockets(user.targetId);
       if (peerSockets.length === 0) {
         if (payload.event === "rtc_invite") {
@@ -642,7 +671,7 @@ export class UserInbox extends DurableObject<Env> {
       try {
         this.ctx.storage.sql.exec(`ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`);
       } catch {
-        // 已存在 is_pinned 列则跳过
+        // ignore
       }
     });
   }
