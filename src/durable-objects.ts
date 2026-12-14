@@ -45,7 +45,7 @@ interface InboxNotifyBody {
 }
 
 // =========================================================================
-// 1. ChatRoom: 群聊 / 私聊房间 Durable Object（支持通话记录、30天瘦身与清空）
+// 1. ChatRoom: 群聊 / 私聊房间 Durable Object
 // =========================================================================
 export class ChatRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -81,7 +81,6 @@ export class ChatRoom extends DurableObject<Env> {
     });
   }
 
-  // 自动清理超过 30 天的图片与语音内容（释放 SQLite 存储空间，文字与通话记录永久保留）
   private purgeExpiredMedia() {
     try {
       const thirtyDaysAgo = Date.now() - 30 * 86400 * 1000;
@@ -136,7 +135,7 @@ export class ChatRoom extends DurableObject<Env> {
       return Response.json({ messages: rows });
     }
 
-    // 4) 内部接口：系统通知或外部信令
+    // 4) 内部接口：系统通知、踢人/注销断开或外部信令
     if (url.pathname === "/internal/system" && request.method === "POST") {
       const body = (await request.json()) as {
         content?: string;
@@ -168,7 +167,7 @@ export class ChatRoom extends DurableObject<Env> {
         for (const ws of targetSockets) {
           try {
             ws.send(JSON.stringify({ event: "kicked", roomId: body.roomId || "" }));
-            ws.close(4003, "Removed from group");
+            ws.close(4003, "Removed from room");
           } catch {
             // ignore
           }
@@ -259,7 +258,6 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // WebRTC 1对1 信令转发
     if (typeof payload.event === "string" && payload.event.startsWith("rtc_")) {
       if (user.roomType !== "dm") return;
 
@@ -345,7 +343,6 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
-    // 发送消息：支持 text / image / audio / call(通话记录) / file
     if (payload.event === "send") {
       if (user.roomType === "group") {
         const member = await this.env.DB.prepare(
@@ -365,9 +362,7 @@ export class ChatRoom extends DurableObject<Env> {
         }
       }
 
-      const msgType = ["text", "image", "audio", "call", "file"].includes(payload.msgType)
-        ? payload.msgType
-        : "text";
+      const msgType = ["text", "image", "audio", "file"].includes(payload.msgType) ? payload.msgType : "text";
       const rawContent = String(payload.content || "").trim();
       const isInlineMedia =
         (msgType === "image" && rawContent.startsWith("data:image/")) ||
@@ -396,8 +391,6 @@ export class ChatRoom extends DurableObject<Env> {
             replyToPreview = "[图片]";
           } else if (quoted.msg_type === "audio") {
             replyToPreview = "[语音]";
-          } else if (quoted.msg_type === "call") {
-            replyToPreview = "[通话记录]";
           } else if (quoted.msg_type === "file") {
             replyToPreview = "[文件]";
           } else {
@@ -446,11 +439,9 @@ export class ChatRoom extends DurableObject<Env> {
           ? "[图片]"
           : msgType === "audio"
             ? "[语音]"
-            : msgType === "call"
-              ? (content.includes('"video"') ? "[视频通话]" : "[语音通话]")
-              : msgType === "file"
-                ? `[文件] ${fileName}`
-                : content.slice(0, 50);
+            : msgType === "file"
+              ? `[文件] ${fileName}`
+              : content.slice(0, 50);
 
       this.ctx.waitUntil(this.dispatchInboxNotifications(user, previewText, now, mentions));
       return;
@@ -684,6 +675,20 @@ export class UserInbox extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    // 注销账号时清空本用户信箱并断开全部标签页
+    if (url.pathname === "/destroy" && request.method === "POST") {
+      this.ctx.storage.sql.exec(`DELETE FROM conversations;`);
+      this.broadcast({ event: "account_deleted" });
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(4001, "Account deleted");
+        } catch {
+          // ignore
+        }
+      }
+      return Response.json({ ok: true });
+    }
 
     if (url.pathname === "/notify" && request.method === "POST") {
       const body = (await request.json()) as InboxNotifyBody;
