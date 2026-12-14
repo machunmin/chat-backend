@@ -368,6 +368,121 @@ export default {
           });
         }
 
+        // 永久注销账号 (POST /api/auth/delete-account)
+        if (path === "/api/auth/delete-account" && method === "POST") {
+          const body = (await request.json()) as { password?: string };
+          const password = String(body.password || "");
+          if (!password) {
+            return errorResponse("请输入当前密码确认注销", 400);
+          }
+
+          const userRow = await env.DB.prepare(
+            `SELECT id, nickname, password_hash FROM users WHERE id = ?`
+          )
+            .bind(currentUser.uid)
+            .first<{ id: string; nickname: string; password_hash: string }>();
+
+          if (!userRow || !(await verifyPassword(password, userRow.password_hash))) {
+            // 返回 400 而不是 401，避免前端误判为 Token 过期
+            return errorResponse("当前密码错误，无法注销账号", 400);
+          }
+
+          const friendshipsRes = await env.DB.prepare(
+            `SELECT requester_id, addressee_id, status FROM friendships
+             WHERE requester_id = ? OR addressee_id = ?`
+          )
+            .bind(currentUser.uid, currentUser.uid)
+            .all<{ requester_id: string; addressee_id: string; status: string }>();
+
+          const groupsRes = await env.DB.prepare(
+            `SELECT group_id, role FROM group_members WHERE user_id = ?`
+          )
+            .bind(currentUser.uid)
+            .all<{ group_id: string; role: string }>();
+
+          const doTasks: Promise<unknown>[] = [];
+
+          // 1) 退出并处理自己加入/创建的群聊
+          for (const gm of groupsRes.results) {
+            await env.DB.prepare(
+              `DELETE FROM group_members WHERE group_id = ? AND user_id = ?`
+            )
+              .bind(gm.group_id, currentUser.uid)
+              .run();
+
+            let noticeText = `${userRow.nickname} 已注销账号并退出群聊`;
+            if (gm.role === "owner") {
+              const nextOwner = await env.DB.prepare(
+                `SELECT user_id FROM group_members WHERE group_id = ? ORDER BY joined_at ASC LIMIT 1`
+              )
+                .bind(gm.group_id)
+                .first<{ user_id: string }>();
+
+              if (nextOwner) {
+                await env.DB.batch([
+                  env.DB.prepare(`UPDATE groups SET owner_id = ? WHERE id = ?`).bind(
+                    nextOwner.user_id,
+                    gm.group_id
+                  ),
+                  env.DB.prepare(
+                    `UPDATE group_members SET role = 'owner' WHERE group_id = ? AND user_id = ?`
+                  ).bind(gm.group_id, nextOwner.user_id),
+                ]);
+                noticeText = `${userRow.nickname} 已注销账号，群主已自动转让`;
+              } else {
+                await env.DB.prepare(`DELETE FROM groups WHERE id = ?`).bind(gm.group_id).run();
+              }
+            }
+
+            const gRoomId = makeGroupRoomId(gm.group_id);
+            const gStub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(gRoomId));
+            doTasks.push(
+              gStub.fetch("https://internal/internal/system", {
+                method: "POST",
+                body: JSON.stringify({
+                  content: noticeText,
+                  kickUid: currentUser.uid,
+                  roomId: gRoomId,
+                }),
+              })
+            );
+          }
+
+          // 2) 删除全部好友关系与 D1 用户记录
+          await env.DB.batch([
+            env.DB.prepare(
+              `DELETE FROM friendships WHERE requester_id = ? OR addressee_id = ?`
+            ).bind(currentUser.uid, currentUser.uid),
+            env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(currentUser.uid),
+          ]);
+
+          // 3) 通知好友清理会话卡片，并销毁自己的 UserInbox
+          for (const f of friendshipsRes.results) {
+            const peerUid = f.requester_id === currentUser.uid ? f.addressee_id : f.requester_id;
+            doTasks.push(pushInboxEvent(env, peerUid, { event: "friend_refresh" }));
+            if (f.status === "accepted") {
+              const dmRoomId = makeDmRoomId(currentUser.uid, peerUid);
+              doTasks.push(removeInboxConversation(env, peerUid, dmRoomId));
+              const dmStub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(dmRoomId));
+              doTasks.push(
+                dmStub.fetch("https://internal/internal/system", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    kickUid: currentUser.uid,
+                    roomId: dmRoomId,
+                  }),
+                })
+              );
+            }
+          }
+
+          const myInboxStub = env.USER_INBOX.get(env.USER_INBOX.idFromName(currentUser.uid));
+          doTasks.push(myInboxStub.fetch("https://internal/destroy", { method: "POST" }));
+
+          ctx.waitUntil(Promise.allSettled(doTasks));
+          return jsonResponse({ ok: true });
+        }
+
         if (path === "/api/rtc/ice" && method === "GET") {
           const fallbackIce = [
             { urls: "stun:stun.l.google.com:19302" },
@@ -429,7 +544,7 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin\/?$/);
+        const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin$/);
         if (pinConvMatch && method === "POST") {
           const roomId = decodeURIComponent(pinConvMatch[1]);
           const body = (await request.json()) as {
@@ -445,7 +560,7 @@ export default {
           });
         }
 
-        const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/?$/);
+        const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
         if (delConvMatch && method === "DELETE") {
           const roomId = decodeURIComponent(delConvMatch[1]);
           await removeInboxConversation(env, currentUser.uid, roomId);
@@ -455,7 +570,7 @@ export default {
         // ===================================================================
         // 3. 房间历史消息查询、搜索 & 一键清空聊天记录
         // ===================================================================
-        const clearMatch = path.match(/^\/api\/rooms\/([^/]+)\/clear\/?$/);
+        const clearMatch = path.match(/^\/api\/rooms\/([^/]+)\/clear$/);
         if (clearMatch && method === "POST") {
           const roomId = decodeURIComponent(clearMatch[1]);
           const perm = await checkRoomPermission(env, currentUser.uid, roomId);
@@ -480,7 +595,7 @@ export default {
           );
         }
 
-        const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history\/?$/);
+        const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history$/);
         if (historyMatch && method === "GET") {
           const roomId = decodeURIComponent(historyMatch[1]);
           const perm = await checkRoomPermission(env, currentUser.uid, roomId);
@@ -493,7 +608,7 @@ export default {
           );
         }
 
-        const searchMatch = path.match(/^\/api\/rooms\/([^/]+)\/search\/?$/);
+        const searchMatch = path.match(/^\/api\/rooms\/([^/]+)\/search$/);
         if (searchMatch && method === "GET") {
           const roomId = decodeURIComponent(searchMatch[1]);
           const perm = await checkRoomPermission(env, currentUser.uid, roomId);
@@ -650,7 +765,7 @@ export default {
           }
         }
 
-        const delFriendMatch = path.match(/^\/api\/friends\/([^/]+)\/?$/);
+        const delFriendMatch = path.match(/^\/api\/friends\/([^/]+)$/);
         if (delFriendMatch && method === "DELETE") {
           const friendId = decodeURIComponent(delFriendMatch[1]);
           await env.DB.prepare(
@@ -760,7 +875,7 @@ export default {
           return jsonResponse({ ok: true, group });
         }
 
-        const membersMatch = path.match(/^\/api\/groups\/([^/]+)\/members\/?$/);
+        const membersMatch = path.match(/^\/api\/groups\/([^/]+)\/members$/);
         if (membersMatch && method === "GET") {
           const groupId = decodeURIComponent(membersMatch[1]);
           const isMember = await env.DB.prepare(
@@ -784,7 +899,7 @@ export default {
           return jsonResponse({ members: members.results });
         }
 
-        const noticeMatch = path.match(/^\/api\/groups\/([^/]+)\/notice\/?$/);
+        const noticeMatch = path.match(/^\/api\/groups\/([^/]+)\/notice$/);
         if (noticeMatch && method === "POST") {
           const groupId = decodeURIComponent(noticeMatch[1]);
           const me = await env.DB.prepare(
@@ -817,7 +932,7 @@ export default {
           return jsonResponse({ ok: true, notice });
         }
 
-        const kickMatch = path.match(/^\/api\/groups\/([^/]+)\/kick\/?$/);
+        const kickMatch = path.match(/^\/api\/groups\/([^/]+)\/kick$/);
         if (kickMatch && method === "POST") {
           const groupId = decodeURIComponent(kickMatch[1]);
           const body = (await request.json()) as { targetUid?: string };
@@ -865,7 +980,7 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        const muteMatch = path.match(/^\/api\/groups\/([^/]+)\/mute\/?$/);
+        const muteMatch = path.match(/^\/api\/groups\/([^/]+)\/mute$/);
         if (muteMatch && method === "POST") {
           const groupId = decodeURIComponent(muteMatch[1]);
           const body = (await request.json()) as { targetUid?: string; minutes?: number };
@@ -912,7 +1027,7 @@ export default {
           return jsonResponse({ ok: true, mutedUntil });
         }
 
-        const leaveMatch = path.match(/^\/api\/groups\/([^/]+)\/leave\/?$/);
+        const leaveMatch = path.match(/^\/api\/groups\/([^/]+)\/leave$/);
         if (leaveMatch && method === "POST") {
           const groupId = decodeURIComponent(leaveMatch[1]);
           const me = await env.DB.prepare(
