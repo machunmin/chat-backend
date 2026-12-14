@@ -30,6 +30,18 @@ interface ChatMessageRow {
   created_at: number;
 }
 
+interface CallStateRow {
+  id: number;
+  caller_uid: string;
+  caller_username: string;
+  caller_nickname: string;
+  caller_color: string;
+  call_type: string;
+  started_at: number;
+  accepted_at: number;
+  connected_at: number;
+}
+
 interface InboxNotifyBody {
   roomId: string;
   roomType: "dm" | "group";
@@ -77,6 +89,19 @@ export class ChatRoom extends DurableObject<Env> {
           updated_at INTEGER NOT NULL
         );
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS call_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          caller_uid TEXT NOT NULL,
+          caller_username TEXT NOT NULL,
+          caller_nickname TEXT NOT NULL,
+          caller_color TEXT NOT NULL,
+          call_type TEXT NOT NULL DEFAULT 'audio',
+          started_at INTEGER NOT NULL,
+          accepted_at INTEGER NOT NULL DEFAULT 0,
+          connected_at INTEGER NOT NULL DEFAULT 0
+        );
+      `);
       this.purgeExpiredMedia();
     });
   }
@@ -94,6 +119,82 @@ export class ChatRoom extends DurableObject<Env> {
       );
     } catch {
       // ignore
+    }
+  }
+
+  private formatCallDuration(ms: number): string {
+    const totalSec = Math.max(1, Math.round(ms / 1000));
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, "0");
+    const ss = String(totalSec % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  }
+
+  // 生成并持久化音视频通话记录气泡，并同步双方左侧会话摘要
+  private async finalizeCallLog(
+    roomId: string,
+    mode: "reject" | "hangup",
+    actorUid: string
+  ) {
+    const cs = this.ctx.storage.sql
+      .exec(`SELECT * FROM call_state WHERE id = 1`)
+      .toArray()[0] as unknown as CallStateRow | undefined;
+
+    if (!cs) return;
+    this.ctx.storage.sql.exec(`DELETE FROM call_state WHERE id = 1`);
+
+    const isVideo = cs.call_type === "video";
+    const prefix = isVideo ? "📹 视频通话" : "📞 语音通话";
+    let label = "";
+
+    if (mode === "reject") {
+      label = `${prefix}：对方已拒绝`;
+    } else if (cs.connected_at > 0) {
+      label = `${prefix}时长 ${this.formatCallDuration(Date.now() - cs.connected_at)}`;
+    } else if (cs.accepted_at > 0) {
+      label = `${prefix}：未接通`;
+    } else if (actorUid === cs.caller_uid) {
+      label = `${prefix}：已取消`;
+    } else {
+      label = `${prefix}：未接听`;
+    }
+
+    const now = Date.now();
+    const inserted = this.ctx.storage.sql
+      .exec(
+        `INSERT INTO messages (
+          client_msg_id, uid, username, nickname, avatar_color,
+          msg_type, content, file_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'call', ?, ?, ?) RETURNING *`,
+        "",
+        cs.caller_uid,
+        cs.caller_username,
+        cs.caller_nickname,
+        cs.caller_color,
+        label,
+        cs.call_type,
+        now
+      )
+      .one() as unknown as ChatMessageRow;
+
+    this.broadcast({ event: "message", roomId, data: inserted });
+
+    // 从 dm_uidA_uidB 中推算另一方 UID，同步双方会话列表摘要
+    if (roomId.startsWith("dm_")) {
+      const parts = roomId.slice(3).split("_");
+      const peerId = parts[0] === cs.caller_uid ? parts[1] : parts[0];
+      if (peerId) {
+        const fakeSender: RoomUserAttachment = {
+          uid: cs.caller_uid,
+          username: cs.caller_username,
+          nickname: cs.caller_nickname,
+          avatarColor: cs.caller_color,
+          roomId,
+          roomType: "dm",
+          roomName: "",
+          targetId: peerId,
+        };
+        await this.dispatchInboxNotifications(fakeSender, label, now, []);
+      }
     }
   }
 
@@ -146,6 +247,15 @@ export class ChatRoom extends DurableObject<Env> {
 
       if (body.rtcEvent) {
         this.broadcast(body.rtcEvent);
+        if (body.rtcEvent.event === "rtc_reject" && typeof body.rtcEvent.roomId === "string") {
+          this.ctx.waitUntil(
+            this.finalizeCallLog(
+              body.rtcEvent.roomId,
+              "reject",
+              String(body.rtcEvent.fromUid || "")
+            )
+          );
+        }
         return Response.json({ ok: true });
       }
 
@@ -258,8 +368,41 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
+    // WebRTC 1对1 信令转发 + 通话状态记录
     if (typeof payload.event === "string" && payload.event.startsWith("rtc_")) {
       if (user.roomType !== "dm") return;
+
+      const now = Date.now();
+      if (payload.event === "rtc_invite") {
+        const callType = payload.callType === "video" ? "video" : "audio";
+        this.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO call_state (
+            id, caller_uid, caller_username, caller_nickname, caller_color,
+            call_type, started_at, accepted_at, connected_at
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, 0, 0)`,
+          user.uid,
+          user.username,
+          user.nickname,
+          user.avatarColor,
+          callType,
+          now
+        );
+      } else if (payload.event === "rtc_accept") {
+        this.ctx.storage.sql.exec(
+          `UPDATE call_state SET accepted_at = ? WHERE id = 1 AND accepted_at = 0`,
+          now
+        );
+      } else if (payload.event === "rtc_connected") {
+        this.ctx.storage.sql.exec(
+          `UPDATE call_state SET connected_at = ? WHERE id = 1 AND connected_at = 0`,
+          now
+        );
+        return; // rtc_connected 仅用于服务端计时，无需广播给对方
+      } else if (payload.event === "rtc_reject") {
+        this.ctx.waitUntil(this.finalizeCallLog(user.roomId, "reject", user.uid));
+      } else if (payload.event === "rtc_hangup") {
+        this.ctx.waitUntil(this.finalizeCallLog(user.roomId, "hangup", user.uid));
+      }
 
       const signalPacket = {
         ...payload,
@@ -391,6 +534,8 @@ export class ChatRoom extends DurableObject<Env> {
             replyToPreview = "[图片]";
           } else if (quoted.msg_type === "audio") {
             replyToPreview = "[语音]";
+          } else if (quoted.msg_type === "call") {
+            replyToPreview = quoted.content.slice(0, 40);
           } else if (quoted.msg_type === "file") {
             replyToPreview = "[文件]";
           } else {
@@ -455,7 +600,7 @@ export class ChatRoom extends DurableObject<Env> {
         .exec(`SELECT * FROM messages WHERE id = ?`, msgId)
         .toArray()[0] as unknown as ChatMessageRow | undefined;
 
-      if (!targetMsg || targetMsg.is_recalled === 1) return;
+      if (!targetMsg || targetMsg.is_recalled === 1 || targetMsg.msg_type === "call") return;
 
       let canRecall = targetMsg.uid === user.uid && Date.now() - targetMsg.created_at <= 120_000;
 
@@ -676,7 +821,6 @@ export class UserInbox extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    // 注销账号时清空本用户信箱并断开全部标签页
     if (url.pathname === "/destroy" && request.method === "POST") {
       this.ctx.storage.sql.exec(`DELETE FROM conversations;`);
       this.broadcast({ event: "account_deleted" });
