@@ -45,7 +45,7 @@ interface InboxNotifyBody {
 }
 
 // =========================================================================
-// 1. ChatRoom: 群聊 / 私聊房间 Durable Object（带30天自动瘦身与清空）
+// 1. ChatRoom: 群聊 / 私聊房间 Durable Object（支持通话记录、30天瘦身与清空）
 // =========================================================================
 export class ChatRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -77,12 +77,11 @@ export class ChatRoom extends DurableObject<Env> {
           updated_at INTEGER NOT NULL
         );
       `);
-      // 启动时自动执行 30 天过期媒体清理（文字永远保留）
       this.purgeExpiredMedia();
     });
   }
 
-  // 自动清理超过 30 天的图片与语音数据，文字记录永久保留
+  // 自动清理超过 30 天的图片与语音内容（释放 SQLite 存储空间，文字与通话记录永久保留）
   private purgeExpiredMedia() {
     try {
       const thirtyDaysAgo = Date.now() - 30 * 86400 * 1000;
@@ -346,6 +345,7 @@ export class ChatRoom extends DurableObject<Env> {
       return;
     }
 
+    // 发送消息：支持 text / image / audio / call(通话记录) / file
     if (payload.event === "send") {
       if (user.roomType === "group") {
         const member = await this.env.DB.prepare(
@@ -365,7 +365,9 @@ export class ChatRoom extends DurableObject<Env> {
         }
       }
 
-      const msgType = ["text", "image", "audio", "file"].includes(payload.msgType) ? payload.msgType : "text";
+      const msgType = ["text", "image", "audio", "call", "file"].includes(payload.msgType)
+        ? payload.msgType
+        : "text";
       const rawContent = String(payload.content || "").trim();
       const isInlineMedia =
         (msgType === "image" && rawContent.startsWith("data:image/")) ||
@@ -394,6 +396,8 @@ export class ChatRoom extends DurableObject<Env> {
             replyToPreview = "[图片]";
           } else if (quoted.msg_type === "audio") {
             replyToPreview = "[语音]";
+          } else if (quoted.msg_type === "call") {
+            replyToPreview = "[通话记录]";
           } else if (quoted.msg_type === "file") {
             replyToPreview = "[文件]";
           } else {
@@ -442,9 +446,11 @@ export class ChatRoom extends DurableObject<Env> {
           ? "[图片]"
           : msgType === "audio"
             ? "[语音]"
-            : msgType === "file"
-              ? `[文件] ${fileName}`
-              : content.slice(0, 50);
+            : msgType === "call"
+              ? (content.includes('"video"') ? "[视频通话]" : "[语音通话]")
+              : msgType === "file"
+                ? `[文件] ${fileName}`
+                : content.slice(0, 50);
 
       this.ctx.waitUntil(this.dispatchInboxNotifications(user, previewText, now, mentions));
       return;
