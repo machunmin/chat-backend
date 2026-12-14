@@ -429,7 +429,7 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin$/);
+        const pinConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/pin\/?$/);
         if (pinConvMatch && method === "POST") {
           const roomId = decodeURIComponent(pinConvMatch[1]);
           const body = (await request.json()) as {
@@ -445,7 +445,7 @@ export default {
           });
         }
 
-        const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
+        const delConvMatch = path.match(/^\/api\/conversations\/([^/]+)\/?$/);
         if (delConvMatch && method === "DELETE") {
           const roomId = decodeURIComponent(delConvMatch[1]);
           await removeInboxConversation(env, currentUser.uid, roomId);
@@ -455,13 +455,12 @@ export default {
         // ===================================================================
         // 3. 房间历史消息查询、搜索 & 一键清空聊天记录
         // ===================================================================
-        const clearMatch = path.match(/^\/api\/rooms\/([^/]+)\/clear$/);
+        const clearMatch = path.match(/^\/api\/rooms\/([^/]+)\/clear\/?$/);
         if (clearMatch && method === "POST") {
           const roomId = decodeURIComponent(clearMatch[1]);
           const perm = await checkRoomPermission(env, currentUser.uid, roomId);
           if (!perm.ok) return errorResponse(perm.message, perm.status);
 
-          // 若为群聊，仅群主或管理员有权清空群聊天记录
           if (roomId.startsWith("group_")) {
             const groupId = roomId.slice(6);
             const member = await env.DB.prepare(
@@ -481,7 +480,7 @@ export default {
           );
         }
 
-        const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history$/);
+        const historyMatch = path.match(/^\/api\/rooms\/([^/]+)\/history\/?$/);
         if (historyMatch && method === "GET") {
           const roomId = decodeURIComponent(historyMatch[1]);
           const perm = await checkRoomPermission(env, currentUser.uid, roomId);
@@ -494,7 +493,7 @@ export default {
           );
         }
 
-        const searchMatch = path.match(/^\/api\/rooms\/([^/]+)\/search$/);
+        const searchMatch = path.match(/^\/api\/rooms\/([^/]+)\/search\/?$/);
         if (searchMatch && method === "GET") {
           const roomId = decodeURIComponent(searchMatch[1]);
           const perm = await checkRoomPermission(env, currentUser.uid, roomId);
@@ -651,7 +650,7 @@ export default {
           }
         }
 
-        const delFriendMatch = path.match(/^\/api\/friends\/([^/]+)$/);
+        const delFriendMatch = path.match(/^\/api\/friends\/([^/]+)\/?$/);
         if (delFriendMatch && method === "DELETE") {
           const friendId = decodeURIComponent(delFriendMatch[1]);
           await env.DB.prepare(
@@ -761,7 +760,7 @@ export default {
           return jsonResponse({ ok: true, group });
         }
 
-        const membersMatch = path.match(/^\/api\/groups\/([^/]+)\/members$/);
+        const membersMatch = path.match(/^\/api\/groups\/([^/]+)\/members\/?$/);
         if (membersMatch && method === "GET") {
           const groupId = decodeURIComponent(membersMatch[1]);
           const isMember = await env.DB.prepare(
@@ -785,7 +784,7 @@ export default {
           return jsonResponse({ members: members.results });
         }
 
-        const noticeMatch = path.match(/^\/api\/groups\/([^/]+)\/notice$/);
+        const noticeMatch = path.match(/^\/api\/groups\/([^/]+)\/notice\/?$/);
         if (noticeMatch && method === "POST") {
           const groupId = decodeURIComponent(noticeMatch[1]);
           const me = await env.DB.prepare(
@@ -818,7 +817,7 @@ export default {
           return jsonResponse({ ok: true, notice });
         }
 
-        const kickMatch = path.match(/^\/api\/groups\/([^/]+)\/kick$/);
+        const kickMatch = path.match(/^\/api\/groups\/([^/]+)\/kick\/?$/);
         if (kickMatch && method === "POST") {
           const groupId = decodeURIComponent(kickMatch[1]);
           const body = (await request.json()) as { targetUid?: string };
@@ -866,7 +865,7 @@ export default {
           return jsonResponse({ ok: true });
         }
 
-        const muteMatch = path.match(/^\/api\/groups\/([^/]+)\/mute$/);
+        const muteMatch = path.match(/^\/api\/groups\/([^/]+)\/mute\/?$/);
         if (muteMatch && method === "POST") {
           const groupId = decodeURIComponent(muteMatch[1]);
           const body = (await request.json()) as { targetUid?: string; minutes?: number };
@@ -913,7 +912,7 @@ export default {
           return jsonResponse({ ok: true, mutedUntil });
         }
 
-        const leaveMatch = path.match(/^\/api\/groups\/([^/]+)\/leave$/);
+        const leaveMatch = path.match(/^\/api\/groups\/([^/]+)\/leave\/?$/);
         if (leaveMatch && method === "POST") {
           const groupId = decodeURIComponent(leaveMatch[1]);
           const me = await env.DB.prepare(
