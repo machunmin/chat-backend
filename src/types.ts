@@ -21,7 +21,7 @@ export interface JWTPayload {
   exp: number;
 }
 
-// ---------------- 10 种推送渠道联合类型 ----------------
+// 10 种推送渠道枚举联合类型
 export type PushChannel =
   | "pushplus"
   | "serverchan"
@@ -34,7 +34,6 @@ export type PushChannel =
   | "webhook"
   | "email";
 
-// 各渠道配置项定义
 export interface PushPlusConfig {
   token: string;
   topic?: string;
@@ -47,16 +46,16 @@ export interface ServerChanConfig {
 
 export interface DingTalkConfig {
   webhookUrl: string;
-  secret?: string; // 加签密钥 (SEC...)
+  secret?: string;
 }
 
 export interface WeComConfig {
-  webhookUrl: string; // 企业微信机器人 Webhook 完整地址或 key
+  webhookUrl: string;
 }
 
 export interface FeishuConfig {
   webhookUrl: string;
-  secret?: string; // 签名校验密钥
+  secret?: string;
 }
 
 export interface DiscordConfig {
@@ -70,34 +69,22 @@ export interface TelegramConfig {
 
 export interface BarkConfig {
   deviceKey: string;
-  serverUrl?: string; // 默认为 https://api.day.app
+  serverUrl?: string;
   group?: string;
   sound?: string;
 }
 
 export interface WebhookConfig {
   url: string;
-  headersJson?: string; // 自定义 JSON 格式 Header，如 {"Authorization": "Bearer xxx"}
+  headersJson?: string;
 }
 
 export interface EmailConfig {
-  apiKey: string; // Resend API Key 或通用邮件 API Key
-  toEmail: string; // 接收提醒的邮箱地址
-  fromEmail?: string; // 自定义发件邮箱 (选填，默认 on-behalf)
-  serviceUrl?: string; // 默认使用 Resend: https://api.resend.com/emails
+  apiKey: string;
+  toEmail: string;
+  fromEmail?: string;
+  serviceUrl?: string;
 }
-
-export type AnyPushConfig =
-  | PushPlusConfig
-  | ServerChanConfig
-  | DingTalkConfig
-  | WeComConfig
-  | FeishuConfig
-  | DiscordConfig
-  | TelegramConfig
-  | BarkConfig
-  | WebhookConfig
-  | EmailConfig;
 
 export interface UserPushConfigRow {
   user_id: string;
@@ -107,7 +94,7 @@ export interface UserPushConfigRow {
   updated_at: number;
 }
 
-// Durable Objects 之间通知的消息体
+// Durable Objects 之间通知的消息体结构
 export interface InboxNotifyBody {
   roomId: string;
   roomType: "dm" | "group";
@@ -120,5 +107,7 @@ export interface InboxNotifyBody {
   incrementUnread: boolean;
   isMentioned: boolean;
   senderId: string;
-  msgType?: string; // 新增：text | image | audio | file | call 等
+  receiverId: string;
+  msgType?: string;
+  appUrl?: string; // 站点访问根链接
 }
