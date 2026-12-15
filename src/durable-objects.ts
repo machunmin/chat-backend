@@ -11,6 +11,7 @@ interface RoomUserAttachment {
   roomType: "dm" | "group";
   roomName: string;
   targetId: string;
+  appUrl: string;
 }
 
 interface ChatMessageRow {
@@ -116,7 +117,7 @@ export class ChatRoom extends DurableObject<Env> {
     return `${mm}:${ss}`;
   }
 
-  // 生成并持久化音视频通话记录气泡，并同步双方左侧会话摘要
+  // 生成并持久化音视频通话记录气泡，并同步双方会话列表摘要
   private async finalizeCallLog(
     roomId: string,
     mode: "reject" | "hangup",
@@ -170,6 +171,16 @@ export class ChatRoom extends DurableObject<Env> {
       const parts = roomId.slice(3).split("_");
       const peerId = parts[0] === cs.caller_uid ? parts[1] : parts[0];
       if (peerId) {
+        // 从当前连接中提取站点访问链接
+        let appUrl = "";
+        for (const ws of this.ctx.getWebSockets()) {
+          const att = ws.deserializeAttachment() as RoomUserAttachment | null;
+          if (att?.appUrl) {
+            appUrl = att.appUrl;
+            break;
+          }
+        }
+
         const fakeSender: RoomUserAttachment = {
           uid: cs.caller_uid,
           username: cs.caller_username,
@@ -179,6 +190,7 @@ export class ChatRoom extends DurableObject<Env> {
           roomType: "dm",
           roomName: "",
           targetId: peerId,
+          appUrl,
         };
         await this.dispatchInboxNotifications(fakeSender, label, now, [], "call");
       }
@@ -289,6 +301,7 @@ export class ChatRoom extends DurableObject<Env> {
     const roomType = (url.searchParams.get("roomType") || "dm") as "dm" | "group";
     const roomName = url.searchParams.get("roomName") || "聊天室";
     const targetId = url.searchParams.get("targetId") || "";
+    const appUrl = url.searchParams.get("appUrl") || "";
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -303,6 +316,7 @@ export class ChatRoom extends DurableObject<Env> {
       roomType,
       roomName,
       targetId,
+      appUrl,
     };
     server.serializeAttachment(attachment);
 
@@ -404,9 +418,7 @@ export class ChatRoom extends DurableObject<Env> {
       if (peerSockets.length === 0) {
         if (payload.event === "rtc_invite") {
           const inboxStub = this.env.USER_INBOX.get(this.env.USER_INBOX.idFromName(user.targetId));
-          const callLabel = payload.callType === "video" ? "视频通话" : "语音通话";
-
-          // 1. 发送 WebSocket 弹窗事件（供未在房间但在首页的用户）
+          // 下发来电弹窗信令；若对方信箱完全离线，则在信箱内部触发第三方强提醒，避免写入未读会话记录
           this.ctx.waitUntil(
             inboxStub.fetch("https://internal/push-event", {
               method: "POST",
@@ -417,30 +429,9 @@ export class ChatRoom extends DurableObject<Env> {
                 fromName: user.nickname,
                 avatarColor: user.avatarColor,
                 callType: payload.callType === "video" ? "video" : "audio",
+                toUid: user.targetId,
+                appUrl: user.appUrl,
               }),
-            })
-          );
-
-          // 2. 对方离线时：下发 notify，触发 [房间名] 昵称：向您发送消息(通话) 的外部第三方推送
-          const notifyBody: InboxNotifyBody = {
-            roomId: user.roomId,
-            roomType: "dm",
-            targetId: user.uid,
-            displayName: user.nickname,
-            avatarColor: user.avatarColor,
-            lastMsg: `[${callLabel}]`,
-            lastSender: user.nickname,
-            lastTime: now,
-            incrementUnread: true,
-            isMentioned: false,
-            senderId: user.uid,
-            receiverId: user.targetId,
-            msgType: "call",
-          };
-          this.ctx.waitUntil(
-            inboxStub.fetch("https://internal/notify", {
-              method: "POST",
-              body: JSON.stringify(notifyBody),
             })
           );
         } else if (payload.event === "rtc_hangup") {
@@ -727,6 +718,7 @@ export class ChatRoom extends DurableObject<Env> {
           senderId: sender.uid,
           receiverId: peerId,
           msgType,
+          appUrl: sender.appUrl,
         };
         tasks.push(
           inboxStub.fetch("https://internal/notify", {
@@ -751,6 +743,7 @@ export class ChatRoom extends DurableObject<Env> {
         senderId: sender.uid,
         receiverId: sender.uid,
         msgType,
+        appUrl: sender.appUrl,
       };
       tasks.push(
         senderInbox.fetch("https://internal/notify", {
@@ -797,6 +790,7 @@ export class ChatRoom extends DurableObject<Env> {
         senderId: sender.uid,
         receiverId: uid,
         msgType,
+        appUrl: sender.appUrl,
       };
       return inboxStub.fetch("https://internal/notify", {
         method: "POST",
@@ -838,7 +832,6 @@ export class UserInbox extends DurableObject<Env> {
     });
   }
 
-  // 离线推送分发（带异常捕获）
   private async triggerOfflinePush(receiverUid: string, body: InboxNotifyBody) {
     try {
       const pushConfig = await this.env.DB.prepare(
@@ -855,9 +848,10 @@ export class UserInbox extends DurableObject<Env> {
         roomName: body.displayName,
         senderNickname: body.lastSender,
         msgType: body.msgType || "text",
+        linkUrl: body.appUrl || "",
       });
     } catch {
-      // 离线推送失败不阻塞核心信箱流程
+      // 离线推送异常不阻断信箱核心流程
     }
   }
 
@@ -882,14 +876,14 @@ export class UserInbox extends DurableObject<Env> {
       const addUnread = body.incrementUnread ? 1 : 0;
       const addMention = body.isMentioned ? 1 : 0;
 
-      // 1. 查询当前房间历史未读数（用于严格频率保护：只推送第一条消息）
+      // 1. 检查会话此前未读数（用于严格频率保护：只推送第 1 条消息）
       const existing = this.ctx.storage.sql
         .exec(`SELECT unread_count FROM conversations WHERE room_id = ?`, body.roomId)
         .toArray()[0] as { unread_count: number } | undefined;
 
       const previousUnread = existing ? existing.unread_count : 0;
       const isFirstUnread = previousUnread === 0; // 此前未读为 0，本次是第一条新消息
-      const isUserOffline = this.ctx.getWebSockets().length === 0; // 用户当前没有任何活跃网页连接
+      const isUserOffline = this.ctx.getWebSockets().length === 0; // 用户没有任何网页连接在线
 
       // 2. 更新或插入会话列表记录
       const updated = this.ctx.storage.sql
@@ -922,7 +916,7 @@ export class UserInbox extends DurableObject<Env> {
         )
         .one();
 
-      // 3. 实时信箱 WebSocket 广播（如果在前台/有连线）
+      // 3. 在线 WebSocket 广播
       this.broadcast({
         event: "conversation_update",
         data: updated,
@@ -931,7 +925,7 @@ export class UserInbox extends DurableObject<Env> {
         senderName: body.lastSender,
       });
 
-      // 4. 【核心频率保护】：仅当用户完全离线 + 需要累加未读 + 是该会话的第一条未读消息时，才触发外部第三方推送
+      // 4. 【频率保护核心】：仅当用户完全离线 + 需要累加未读 + 是该会话首条未读消息时，才发起外部第三方推送
       if (isUserOffline && body.incrementUnread && isFirstUnread && body.receiverId) {
         this.ctx.waitUntil(this.triggerOfflinePush(body.receiverId, body));
       }
@@ -994,8 +988,35 @@ export class UserInbox extends DurableObject<Env> {
     }
 
     if (url.pathname === "/push-event" && request.method === "POST") {
-      const payload = await request.json();
+      const payload = (await request.json()) as any;
       this.broadcast(payload);
+
+      // 来电时如果用户完全离线，直接触发第三方推送，不落会话未读记录
+      if (
+        payload.event === "incoming_call" &&
+        this.ctx.getWebSockets().length === 0 &&
+        payload.toUid
+      ) {
+        this.ctx.waitUntil(
+          this.triggerOfflinePush(payload.toUid, {
+            roomId: payload.roomId,
+            roomType: "dm",
+            targetId: payload.fromUid,
+            displayName: payload.fromName,
+            avatarColor: payload.avatarColor,
+            lastMsg: payload.callType === "video" ? "[视频通话]" : "[语音通话]",
+            lastSender: payload.fromName,
+            lastTime: Date.now(),
+            incrementUnread: false,
+            isMentioned: false,
+            senderId: payload.fromUid,
+            receiverId: payload.toUid,
+            msgType: "call",
+            appUrl: payload.appUrl || "",
+          })
+        );
+      }
+
       return Response.json({ ok: true });
     }
 
