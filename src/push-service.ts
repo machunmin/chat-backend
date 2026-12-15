@@ -16,11 +16,9 @@ export interface PushMessagePayload {
   roomName: string;
   senderNickname: string;
   msgType: string;
+  linkUrl?: string;
 }
 
-/**
- * 转换消息类型为友好中文标签
- */
 export function getMsgTypeLabel(msgType: string): string {
   switch (msgType) {
     case "image":
@@ -39,21 +37,22 @@ export function getMsgTypeLabel(msgType: string): string {
 }
 
 /**
- * 按照严格规范格式化推送内容：
- * [房间名] 昵称：向您发送消息(消息类型)
+ * 按照规范格式化推送消息，并带上用户登录进入聊天页面的直接链接
  */
-export function formatPushMessage(payload: PushMessagePayload): { title: string; body: string } {
+export function formatPushMessage(payload: PushMessagePayload): { title: string; body: string; linkUrl: string } {
   const room = payload.roomName || "聊天室";
   const sender = payload.senderNickname || "用户";
   const typeLabel = getMsgTypeLabel(payload.msgType);
+  const linkUrl = (payload.linkUrl || "").trim();
 
   const title = `[${room}] 新消息提醒`;
-  const body = `[${room}] ${sender}：向您发送消息(${typeLabel})`;
+  let body = `[${room}] ${sender}：向您发送消息(${typeLabel})`;
+  if (linkUrl) {
+    body += `\n\n🔗 登录进入聊天：${linkUrl}`;
+  }
 
-  return { title, body };
+  return { title, body, linkUrl };
 }
-
-// ---------------- 基础工具：Web Crypto HMAC 签名 ----------------
 
 const textEncoder = new TextEncoder();
 
@@ -74,20 +73,22 @@ async function hmacSha256Base64(secret: string, content: string): Promise<string
   return btoa(binary);
 }
 
-// ---------------- 10 种推送渠道独立实现 ----------------
-
 // 1. PushPlus 微信推送
-async function pushToPushPlus(config: PushPlusConfig, title: string, body: string) {
+async function pushToPushPlus(config: PushPlusConfig, title: string, body: string, linkUrl: string) {
   if (!config.token) throw new Error("PushPlus Token 未配置");
+  const content = linkUrl
+    ? `${body.replace(/\n/g, "<br/>")}<br/><br/><a href="${linkUrl}">👉 点击直接进入聊天页面</a>`
+    : body;
+
   const res = await fetch("http://www.pushplus.plus/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       token: config.token.trim(),
       title,
-      content: body,
+      content,
       topic: config.topic?.trim() || "",
-      template: config.template || "txt",
+      template: config.template || "html",
     }),
   });
   const data = (await res.json()) as { code?: number; msg?: string };
@@ -97,14 +98,16 @@ async function pushToPushPlus(config: PushPlusConfig, title: string, body: strin
 }
 
 // 2. Server酱·Turbo 微信推送
-async function pushToServerChan(config: ServerChanConfig, title: string, body: string) {
+async function pushToServerChan(config: ServerChanConfig, title: string, body: string, linkUrl: string) {
   const sendKey = (config.sendKey || "").trim();
   if (!sendKey) throw new Error("Server酱 SendKey 未配置");
+  const desp = linkUrl ? `${body}\n\n[👉 点击进入聊天页面](${linkUrl})` : body;
+
   const url = `https://sctapi.ftqq.com/${sendKey}.send`;
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ title, desp: body }),
+    body: new URLSearchParams({ title, desp }),
   });
   const data = (await res.json()) as { code?: number; message?: string };
   if (data.code !== 0) {
@@ -112,7 +115,7 @@ async function pushToServerChan(config: ServerChanConfig, title: string, body: s
   }
 }
 
-// 3. 钉钉群机器人 (支持 Secret 加签)
+// 3. 钉钉群机器人
 async function pushToDingTalk(config: DingTalkConfig, title: string, body: string) {
   let webhook = (config.webhookUrl || "").trim();
   if (!webhook) throw new Error("钉钉 Webhook URL 未配置");
@@ -130,7 +133,7 @@ async function pushToDingTalk(config: DingTalkConfig, title: string, body: strin
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       msgtype: "text",
-      text: { content: `${title}\n${body}` },
+      text: { content: `${title}\n\n${body}` },
     }),
   });
   const data = (await res.json()) as { errcode?: number; errmsg?: string };
@@ -152,7 +155,7 @@ async function pushToWeCom(config: WeComConfig, title: string, body: string) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       msgtype: "text",
-      text: { content: `${title}\n${body}` },
+      text: { content: `${title}\n\n${body}` },
     }),
   });
   const data = (await res.json()) as { errcode?: number; errmsg?: string };
@@ -161,14 +164,14 @@ async function pushToWeCom(config: WeComConfig, title: string, body: string) {
   }
 }
 
-// 5. 飞书自定义机器人 (支持 Secret 签名)
+// 5. 飞书自定义机器人
 async function pushToFeishu(config: FeishuConfig, title: string, body: string) {
   const url = (config.webhookUrl || "").trim();
   if (!url) throw new Error("飞书 Webhook URL 未配置");
 
   const payload: Record<string, unknown> = {
     msg_type: "text",
-    content: { text: `${title}\n${body}` },
+    content: { text: `${title}\n\n${body}` },
   };
 
   if (config.secret && config.secret.trim()) {
@@ -191,7 +194,7 @@ async function pushToFeishu(config: FeishuConfig, title: string, body: string) {
 }
 
 // 6. Discord Webhook
-async function pushToDiscord(config: DiscordConfig, title: string, body: string) {
+async function pushToDiscord(config: DiscordConfig, title: string, body: string, linkUrl: string) {
   const url = (config.webhookUrl || "").trim();
   if (!url) throw new Error("Discord Webhook URL 未配置");
 
@@ -203,6 +206,7 @@ async function pushToDiscord(config: DiscordConfig, title: string, body: string)
       embeds: [
         {
           title,
+          url: linkUrl || undefined,
           description: body,
           color: 0x5865f2,
           timestamp: new Date().toISOString(),
@@ -217,13 +221,16 @@ async function pushToDiscord(config: DiscordConfig, title: string, body: string)
 }
 
 // 7. Telegram Bot
-async function pushToTelegram(config: TelegramConfig, title: string, body: string) {
+async function pushToTelegram(config: TelegramConfig, title: string, body: string, linkUrl: string) {
   const token = (config.botToken || "").trim();
   const chatId = (config.chatId || "").trim();
   if (!token || !chatId) throw new Error("Telegram BotToken 或 ChatID 未配置");
 
   const url = `https://api.telegram.org/bot${token}/sendMessage`;
-  const text = `<b>${title}</b>\n\n${body}`;
+  let text = `<b>${title}</b>\n\n${body}`;
+  if (linkUrl) {
+    text += `\n\n👉 <a href="${linkUrl}">点击直接进入聊天页面</a>`;
+  }
 
   const res = await fetch(url, {
     method: "POST",
@@ -240,8 +247,8 @@ async function pushToTelegram(config: TelegramConfig, title: string, body: strin
   }
 }
 
-// 8. Bark 苹果推送
-async function pushToBark(config: BarkConfig, title: string, body: string) {
+// 8. Bark 苹果推送（附带直达 URL，iOS 上点击通知可直接在 Safari 打开登录聊天页）
+async function pushToBark(config: BarkConfig, title: string, body: string, linkUrl: string) {
   const deviceKey = (config.deviceKey || "").trim();
   if (!deviceKey) throw new Error("Bark DeviceKey 未配置");
 
@@ -249,16 +256,21 @@ async function pushToBark(config: BarkConfig, title: string, body: string) {
   base = base.replace(/\/+$/, "");
 
   const url = `${base}/push`;
+  const postData: Record<string, unknown> = {
+    device_key: deviceKey,
+    title,
+    body,
+    group: config.group?.trim() || "EdgeChat",
+    sound: config.sound?.trim() || "minuet",
+  };
+  if (linkUrl) {
+    postData.url = linkUrl;
+  }
+
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      device_key: deviceKey,
-      title,
-      body,
-      group: config.group?.trim() || "EdgeChat",
-      sound: config.sound?.trim() || "minuet",
-    }),
+    body: JSON.stringify(postData),
   });
   const data = (await res.json()) as { code?: number; message?: string };
   if (data.code !== 200 && data.code !== undefined) {
@@ -281,7 +293,7 @@ async function pushToWebhook(config: WebhookConfig, title: string, body: string,
         customHeaders = { ...customHeaders, ...parsed };
       }
     } catch {
-      // 忽略 Header 解析错误
+      // ignore
     }
   }
 
@@ -296,6 +308,7 @@ async function pushToWebhook(config: WebhookConfig, title: string, body: string,
       senderNickname: payload.senderNickname,
       msgType: payload.msgType,
       typeLabel: getMsgTypeLabel(payload.msgType),
+      linkUrl: payload.linkUrl || "",
       timestamp: Date.now(),
     }),
   });
@@ -305,8 +318,8 @@ async function pushToWebhook(config: WebhookConfig, title: string, body: string,
   }
 }
 
-// 10. 邮件推送 (默认对接 Resend，同时兼容标准 REST 邮件代理)
-async function pushToEmail(config: EmailConfig, title: string, body: string) {
+// 10. 邮件推送（HTML 增加专属直达按钮）
+async function pushToEmail(config: EmailConfig, title: string, body: string, linkUrl: string) {
   const apiKey = (config.apiKey || "").trim();
   const toEmail = (config.toEmail || "").trim();
   if (!apiKey || !toEmail) throw new Error("邮件推送 API Key 或收件邮箱未配置");
@@ -325,13 +338,18 @@ async function pushToEmail(config: EmailConfig, title: string, body: string) {
       to: [toEmail],
       subject: title,
       html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; background-color: #f6f8fa; border-radius: 8px;">
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 24px; background-color: #f6f8fa; border-radius: 8px;">
           <h2 style="color: #24292f; margin-top: 0;">${title}</h2>
-          <div style="background: #ffffff; padding: 16px; border: 1px solid #d0d7de; border-radius: 6px; font-size: 15px; color: #1f2328; line-height: 1.6;">
-            ${body}
+          <div style="background: #ffffff; padding: 18px; border: 1px solid #d0d7de; border-radius: 6px; font-size: 15px; color: #1f2328; line-height: 1.6;">
+            ${body.replace(/\n/g, "<br/>")}
           </div>
-          <p style="margin-top: 16px; font-size: 12px; color: #656d76;">
-            此邮件由 EdgeChat 在您处于离线状态时自动发出，请登录聊天室查看详情。
+          ${linkUrl ? `
+          <div style="margin-top: 22px;">
+            <a href="${linkUrl}" style="display: inline-block; background-color: #5865f2; color: #ffffff; padding: 11px 22px; border-radius: 6px; text-decoration: none; font-weight: 600; font-size: 14px;">👉 立即登录进入聊天页面</a>
+          </div>
+          ` : ""}
+          <p style="margin-top: 22px; font-size: 12px; color: #656d76;">
+            此通知由 EdgeChat 在您处于完全离线状态时自动发出。
           </p>
         </div>
       `,
@@ -346,24 +364,21 @@ async function pushToEmail(config: EmailConfig, title: string, body: string) {
 
 // ---------------- 统一分发与测试入口 ----------------
 
-/**
- * 执行推送总入口
- */
 export async function sendOfflinePush(
   channel: PushChannel,
   configRaw: unknown,
   payload: PushMessagePayload
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const { title, body } = formatPushMessage(payload);
+    const { title, body, linkUrl } = formatPushMessage(payload);
     const config = (typeof configRaw === "string" ? JSON.parse(configRaw) : configRaw) || {};
 
     switch (channel) {
       case "pushplus":
-        await pushToPushPlus(config as PushPlusConfig, title, body);
+        await pushToPushPlus(config as PushPlusConfig, title, body, linkUrl);
         break;
       case "serverchan":
-        await pushToServerChan(config as ServerChanConfig, title, body);
+        await pushToServerChan(config as ServerChanConfig, title, body, linkUrl);
         break;
       case "dingtalk":
         await pushToDingTalk(config as DingTalkConfig, title, body);
@@ -375,19 +390,19 @@ export async function sendOfflinePush(
         await pushToFeishu(config as FeishuConfig, title, body);
         break;
       case "discord":
-        await pushToDiscord(config as DiscordConfig, title, body);
+        await pushToDiscord(config as DiscordConfig, title, body, linkUrl);
         break;
       case "telegram":
-        await pushToTelegram(config as TelegramConfig, title, body);
+        await pushToTelegram(config as TelegramConfig, title, body, linkUrl);
         break;
       case "bark":
-        await pushToBark(config as BarkConfig, title, body);
+        await pushToBark(config as BarkConfig, title, body, linkUrl);
         break;
       case "webhook":
         await pushToWebhook(config as WebhookConfig, title, body, payload);
         break;
       case "email":
-        await pushToEmail(config as EmailConfig, title, body);
+        await pushToEmail(config as EmailConfig, title, body, linkUrl);
         break;
       default:
         throw new Error(`未知的推送渠道类型: ${channel}`);
@@ -400,17 +415,16 @@ export async function sendOfflinePush(
   }
 }
 
-/**
- * 用户在设置页面点击【测试推送】时的验证函数
- */
 export async function testPushChannel(
   channel: PushChannel,
-  configRaw: unknown
+  configRaw: unknown,
+  appUrl?: string
 ): Promise<{ success: boolean; error?: string }> {
   const testPayload: PushMessagePayload = {
     roomName: "系统测试通知",
     senderNickname: "EdgeChat小助手",
     msgType: "text",
+    linkUrl: appUrl || "",
   };
   return sendOfflinePush(channel, configRaw, testPayload);
-    }
+}
