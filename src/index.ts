@@ -13,7 +13,7 @@ import {
   verifyPassword,
 } from "./utils";
 
-// 必须导出 Durable Objects 类供 Wrangler 绑定
+// 导出 Durable Objects 类供 Wrangler 绑定
 export { ChatRoom, UserInbox } from "./durable-objects";
 
 const AVATAR_COLORS = [
@@ -191,6 +191,7 @@ export default {
         doUrl.searchParams.set("roomType", type);
         doUrl.searchParams.set("roomName", roomName);
         doUrl.searchParams.set("targetId", target);
+        doUrl.searchParams.set("appUrl", url.origin); // 传入网站站点根路径
 
         const stub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
         return stub.fetch(new Request(doUrl.toString(), request));
@@ -386,7 +387,7 @@ export default {
 
           if (!row) {
             return jsonResponse({
-              enabled: 0,
+              enabled: false,
               channel: "bark",
               config: {},
             });
@@ -422,14 +423,10 @@ export default {
           const configJson = JSON.stringify(body.config || {});
           const now = Date.now();
 
+          // 使用绝对兼容的 INSERT OR REPLACE 保证 100% 正确落库
           await env.DB.prepare(
-            `INSERT INTO user_push_configs (user_id, enabled, channel, config_json, updated_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(user_id) DO UPDATE SET
-               enabled = excluded.enabled,
-               channel = excluded.channel,
-               config_json = excluded.config_json,
-               updated_at = excluded.updated_at`
+            `INSERT OR REPLACE INTO user_push_configs (user_id, enabled, channel, config_json, updated_at)
+             VALUES (?, ?, ?, ?, ?)`
           )
             .bind(currentUser.uid, enabled, channel, configJson, now)
             .run();
@@ -448,7 +445,7 @@ export default {
             return errorResponse("不支持的推送渠道类型");
           }
 
-          const testResult = await testPushChannel(channel, body.config || {});
+          const testResult = await testPushChannel(channel, body.config || {}, url.origin);
           if (!testResult.success) {
             return errorResponse(`测试推送失败：${testResult.error || "未知原因"}`);
           }
@@ -535,7 +532,7 @@ export default {
             );
           }
 
-          // 2) 删除全部好友关系、推送配置与 D1 用户记录
+          // 2) 删除全部好友关系、离线推送配置与 D1 用户记录
           await env.DB.batch([
             env.DB.prepare(
               `DELETE FROM friendships WHERE requester_id = ? OR addressee_id = ?`
