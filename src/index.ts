@@ -1,4 +1,5 @@
-import type { Env, JWTPayload } from "./types";
+import type { Env, JWTPayload, PushChannel, UserPushConfigRow } from "./types";
+import { testPushChannel } from "./push-service";
 import {
   errorResponse,
   fetchFromGitHub,
@@ -18,6 +19,11 @@ export { ChatRoom, UserInbox } from "./durable-objects";
 const AVATAR_COLORS = [
   "#5865F2", "#3BA55C", "#FAA61A", "#ED4245",
   "#EB459E", "#00AFF4", "#9B59B6", "#1ABC9C",
+];
+
+const VALID_PUSH_CHANNELS: PushChannel[] = [
+  "pushplus", "serverchan", "dingtalk", "wecom",
+  "feishu", "discord", "telegram", "bark", "webhook", "email"
 ];
 
 function generateInviteCode(length = 8): string {
@@ -368,6 +374,88 @@ export default {
           });
         }
 
+        // ===================================================================
+        // 2.1 用户离线第三方推送设置接口 (/api/push/*)
+        // ===================================================================
+        if (path === "/api/push/config" && method === "GET") {
+          const row = await env.DB.prepare(
+            `SELECT enabled, channel, config_json FROM user_push_configs WHERE user_id = ?`
+          )
+            .bind(currentUser.uid)
+            .first<{ enabled: number; channel: PushChannel; config_json: string }>();
+
+          if (!row) {
+            return jsonResponse({
+              enabled: 0,
+              channel: "bark",
+              config: {},
+            });
+          }
+
+          let config = {};
+          try {
+            config = JSON.parse(row.config_json);
+          } catch {
+            // ignore
+          }
+
+          return jsonResponse({
+            enabled: Boolean(row.enabled),
+            channel: row.channel,
+            config,
+          });
+        }
+
+        if (path === "/api/push/config" && method === "POST") {
+          const body = (await request.json()) as {
+            enabled?: boolean;
+            channel?: PushChannel;
+            config?: unknown;
+          };
+
+          const enabled = body.enabled ? 1 : 0;
+          const channel = (body.channel || "bark") as PushChannel;
+          if (!VALID_PUSH_CHANNELS.includes(channel)) {
+            return errorResponse("不支持的推送渠道类型");
+          }
+
+          const configJson = JSON.stringify(body.config || {});
+          const now = Date.now();
+
+          await env.DB.prepare(
+            `INSERT INTO user_push_configs (user_id, enabled, channel, config_json, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+               enabled = excluded.enabled,
+               channel = excluded.channel,
+               config_json = excluded.config_json,
+               updated_at = excluded.updated_at`
+          )
+            .bind(currentUser.uid, enabled, channel, configJson, now)
+            .run();
+
+          return jsonResponse({ ok: true, message: "推送设置已保存" });
+        }
+
+        if (path === "/api/push/test" && method === "POST") {
+          const body = (await request.json()) as {
+            channel?: PushChannel;
+            config?: unknown;
+          };
+
+          const channel = (body.channel || "bark") as PushChannel;
+          if (!VALID_PUSH_CHANNELS.includes(channel)) {
+            return errorResponse("不支持的推送渠道类型");
+          }
+
+          const testResult = await testPushChannel(channel, body.config || {});
+          if (!testResult.success) {
+            return errorResponse(`测试推送失败：${testResult.error || "未知原因"}`);
+          }
+
+          return jsonResponse({ ok: true, message: "测试推送已发出，请在对应应用中查收！" });
+        }
+
         // 永久注销账号 (POST /api/auth/delete-account)
         if (path === "/api/auth/delete-account" && method === "POST") {
           const body = (await request.json()) as { password?: string };
@@ -383,7 +471,6 @@ export default {
             .first<{ id: string; nickname: string; password_hash: string }>();
 
           if (!userRow || !(await verifyPassword(password, userRow.password_hash))) {
-            // 返回 400 而不是 401，避免前端误判为 Token 过期
             return errorResponse("当前密码错误，无法注销账号", 400);
           }
 
@@ -448,11 +535,12 @@ export default {
             );
           }
 
-          // 2) 删除全部好友关系与 D1 用户记录
+          // 2) 删除全部好友关系、推送配置与 D1 用户记录
           await env.DB.batch([
             env.DB.prepare(
               `DELETE FROM friendships WHERE requester_id = ? OR addressee_id = ?`
             ).bind(currentUser.uid, currentUser.uid),
+            env.DB.prepare(`DELETE FROM user_push_configs WHERE user_id = ?`).bind(currentUser.uid),
             env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(currentUser.uid),
           ]);
 
