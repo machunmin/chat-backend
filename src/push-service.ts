@@ -37,7 +37,8 @@ export function getMsgTypeLabel(msgType: string): string {
 }
 
 /**
- * 按照规范格式化推送消息，并带上用户登录进入聊天页面的直接链接
+ * 格式化推送消息：
+ * 正文保持干净的纯净文本格式，不包含裸露的 URL 字符串
  */
 export function formatPushMessage(payload: PushMessagePayload): { title: string; body: string; linkUrl: string } {
   const room = payload.roomName || "聊天室";
@@ -46,10 +47,7 @@ export function formatPushMessage(payload: PushMessagePayload): { title: string;
   const linkUrl = (payload.linkUrl || "").trim();
 
   const title = `[${room}] 新消息提醒`;
-  let body = `[${room}] ${sender}：向您发送消息(${typeLabel})`;
-  if (linkUrl) {
-    body += `\n\n🔗 登录进入聊天：${linkUrl}`;
-  }
+  const body = `[${room}] ${sender}：向您发送消息(${typeLabel})`;
 
   return { title, body, linkUrl };
 }
@@ -73,11 +71,11 @@ async function hmacSha256Base64(secret: string, content: string): Promise<string
   return btoa(binary);
 }
 
-// 1. PushPlus 微信推送
+// 1. PushPlus 微信推送（卡片超链接）
 async function pushToPushPlus(config: PushPlusConfig, title: string, body: string, linkUrl: string) {
   if (!config.token) throw new Error("PushPlus Token 未配置");
   const content = linkUrl
-    ? `${body.replace(/\n/g, "<br/>")}<br/><br/><a href="${linkUrl}">👉 点击直接进入聊天页面</a>`
+    ? `<p style="font-size:15px;color:#333;">${body}</p><p style="margin-top:16px;"><a href="${linkUrl}" style="display:inline-block;padding:8px 16px;background:#5865F2;color:#fff;border-radius:4px;text-decoration:none;">👉 立即登录进入聊天页面</a></p>`
     : body;
 
   const res = await fetch("http://www.pushplus.plus/send", {
@@ -97,11 +95,11 @@ async function pushToPushPlus(config: PushPlusConfig, title: string, body: strin
   }
 }
 
-// 2. Server酱·Turbo 微信推送
+// 2. Server酱·Turbo 微信推送（Markdown 卡片）
 async function pushToServerChan(config: ServerChanConfig, title: string, body: string, linkUrl: string) {
   const sendKey = (config.sendKey || "").trim();
   if (!sendKey) throw new Error("Server酱 SendKey 未配置");
-  const desp = linkUrl ? `${body}\n\n[👉 点击进入聊天页面](${linkUrl})` : body;
+  const desp = linkUrl ? `${body}\n\n[👉 立即登录进入聊天页面](${linkUrl})` : body;
 
   const url = `https://sctapi.ftqq.com/${sendKey}.send`;
   const res = await fetch(url, {
@@ -115,7 +113,7 @@ async function pushToServerChan(config: ServerChanConfig, title: string, body: s
   }
 }
 
-// 3. 钉钉群机器人
+// 3. 钉钉群机器人（保持纯净文本，无裸链）
 async function pushToDingTalk(config: DingTalkConfig, title: string, body: string) {
   let webhook = (config.webhookUrl || "").trim();
   if (!webhook) throw new Error("钉钉 Webhook URL 未配置");
@@ -142,7 +140,7 @@ async function pushToDingTalk(config: DingTalkConfig, title: string, body: strin
   }
 }
 
-// 4. 企业微信群机器人
+// 4. 企业微信群机器人（保持纯净文本，无裸链）
 async function pushToWeCom(config: WeComConfig, title: string, body: string) {
   let url = (config.webhookUrl || "").trim();
   if (!url) throw new Error("企业微信 Webhook URL 未配置");
@@ -164,7 +162,7 @@ async function pushToWeCom(config: WeComConfig, title: string, body: string) {
   }
 }
 
-// 5. 飞书自定义机器人
+// 5. 飞书自定义机器人（保持纯净文本，无裸链）
 async function pushToFeishu(config: FeishuConfig, title: string, body: string) {
   const url = (config.webhookUrl || "").trim();
   if (!url) throw new Error("飞书 Webhook URL 未配置");
@@ -193,10 +191,12 @@ async function pushToFeishu(config: FeishuConfig, title: string, body: string) {
   }
 }
 
-// 6. Discord Webhook
+// 6. Discord Webhook（Embed 交互卡片）
 async function pushToDiscord(config: DiscordConfig, title: string, body: string, linkUrl: string) {
   const url = (config.webhookUrl || "").trim();
   if (!url) throw new Error("Discord Webhook URL 未配置");
+
+  const description = linkUrl ? `${body}\n\n[👉 立即登录进入聊天页面](${linkUrl})` : body;
 
   const res = await fetch(url, {
     method: "POST",
@@ -207,7 +207,7 @@ async function pushToDiscord(config: DiscordConfig, title: string, body: string,
         {
           title,
           url: linkUrl || undefined,
-          description: body,
+          description,
           color: 0x5865f2,
           timestamp: new Date().toISOString(),
         },
@@ -220,7 +220,7 @@ async function pushToDiscord(config: DiscordConfig, title: string, body: string,
   }
 }
 
-// 7. Telegram Bot
+// 7. Telegram Bot（HTML 交互超链接）
 async function pushToTelegram(config: TelegramConfig, title: string, body: string, linkUrl: string) {
   const token = (config.botToken || "").trim();
   const chatId = (config.chatId || "").trim();
@@ -229,7 +229,7 @@ async function pushToTelegram(config: TelegramConfig, title: string, body: strin
   const url = `https://api.telegram.org/bot${token}/sendMessage`;
   let text = `<b>${title}</b>\n\n${body}`;
   if (linkUrl) {
-    text += `\n\n👉 <a href="${linkUrl}">点击直接进入聊天页面</a>`;
+    text += `\n\n<a href="${linkUrl}">👉 立即登录进入聊天页面</a>`;
   }
 
   const res = await fetch(url, {
@@ -247,7 +247,7 @@ async function pushToTelegram(config: TelegramConfig, title: string, body: strin
   }
 }
 
-// 8. Bark 苹果推送（附带直达 URL，iOS 上点击通知可直接在 Safari 打开登录聊天页）
+// 8. Bark 苹果推送（点击通知卡片直接在手机浏览器中唤起聊天室）
 async function pushToBark(config: BarkConfig, title: string, body: string, linkUrl: string) {
   const deviceKey = (config.deviceKey || "").trim();
   if (!deviceKey) throw new Error("Bark DeviceKey 未配置");
@@ -259,12 +259,12 @@ async function pushToBark(config: BarkConfig, title: string, body: string, linkU
   const postData: Record<string, unknown> = {
     device_key: deviceKey,
     title,
-    body,
+    body, // 正文保持无裸链的极简纯净格式
     group: config.group?.trim() || "EdgeChat",
     sound: config.sound?.trim() || "minuet",
   };
   if (linkUrl) {
-    postData.url = linkUrl;
+    postData.url = linkUrl; // 点击横幅或通知直接跳转
   }
 
   const res = await fetch(url, {
@@ -318,7 +318,7 @@ async function pushToWebhook(config: WebhookConfig, title: string, body: string,
   }
 }
 
-// 10. 邮件推送（HTML 增加专属直达按钮）
+// 10. 邮件推送（正文干净无裸链，下方展示标准按钮）
 async function pushToEmail(config: EmailConfig, title: string, body: string, linkUrl: string) {
   const apiKey = (config.apiKey || "").trim();
   const toEmail = (config.toEmail || "").trim();
@@ -349,7 +349,7 @@ async function pushToEmail(config: EmailConfig, title: string, body: string, lin
           </div>
           ` : ""}
           <p style="margin-top: 22px; font-size: 12px; color: #656d76;">
-            此通知由 EdgeChat 在您处于完全离线状态时自动发出。
+            此通知由 EdgeChat 在您完全离线时自动发出。
           </p>
         </div>
       `,
